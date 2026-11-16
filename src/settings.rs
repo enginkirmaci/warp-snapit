@@ -320,7 +320,7 @@ fn de_thickness<'de, D: Deserializer<'de>>(deserializer: D) -> Result<f64, D::Er
 
 /// `SnapAreaTheme` from the .NET app.
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
-#[serde(default, rename_all = "snake_case")]
+#[serde(default, rename_all = "snake_case", deny_unknown_fields)]
 pub struct Theme {
     pub highlight_color: Color,
     pub overlay_color: Color,
@@ -346,7 +346,7 @@ impl Default for Theme {
 
 /// `settings.json`.
 #[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(default, rename_all = "snake_case")]
+#[serde(default, rename_all = "snake_case", deny_unknown_fields)]
 pub struct Settings {
     pub enable_mouse: bool,
     pub drag_by_title: bool,
@@ -359,12 +359,8 @@ pub struct Settings {
     pub disable_for_fullscreen: bool,
     pub disable_for_modal: bool,
     pub enable_automatic_window_cornering: bool,
-    /// Kept for the old .NET setting and for a faithful round trip; the Rust
-    /// engine reads it but the elevation prompt itself is the OS's.
-    pub run_as_admin: bool,
     pub screens_layouts: HashMap<String, String>,
     pub deactivated_screens: Vec<String>,
-    pub mouse_hover_animation: bool,
     pub theme: Theme,
 }
 
@@ -381,10 +377,8 @@ impl Default for Settings {
             disable_for_fullscreen: true,
             disable_for_modal: true,
             enable_automatic_window_cornering: false,
-            run_as_admin: false,
             screens_layouts: HashMap::new(),
             deactivated_screens: Vec::new(),
-            mouse_hover_animation: false,
             theme: Theme::default(),
         }
     }
@@ -396,7 +390,7 @@ impl Default for Settings {
 
 /// A `LayoutLines` entry.
 #[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(default, rename_all = "snake_case")]
+#[serde(default, rename_all = "snake_case", deny_unknown_fields)]
 pub struct LayoutLine {
     pub point: Point,
     pub size: Size,
@@ -416,7 +410,7 @@ impl Default for LayoutLine {
 /// A `LayoutOverlays` entry; `mini_overlay` is where the normal-state preview
 /// is drawn, while `point`/`size` describe the merged zone itself.
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
-#[serde(default, rename_all = "snake_case")]
+#[serde(default, rename_all = "snake_case", deny_unknown_fields)]
 pub struct LayoutOverlay {
     pub point: Point,
     pub size: Size,
@@ -424,7 +418,7 @@ pub struct LayoutOverlay {
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
-#[serde(default, rename_all = "snake_case")]
+#[serde(default, rename_all = "snake_case", deny_unknown_fields)]
 pub struct MiniOverlay {
     pub point: Point,
     pub size: Size,
@@ -432,7 +426,7 @@ pub struct MiniOverlay {
 
 /// A layout file from `layouts/*.json`.
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
-#[serde(default, rename_all = "snake_case")]
+#[serde(default, rename_all = "snake_case", deny_unknown_fields)]
 pub struct Layout {
     pub guid: String,
     pub name: String,
@@ -464,7 +458,7 @@ impl Layout {
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
-#[serde(default, rename_all = "snake_case")]
+#[serde(default, rename_all = "snake_case", deny_unknown_fields)]
 pub struct ExcludedApplication {
     pub keyword: String,
     pub match_rule: MatchRule,
@@ -540,27 +534,80 @@ pub fn wildcard_match(pattern: &str, input: &str) -> bool {
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
-#[serde(default, rename_all = "snake_case")]
+#[serde(default, rename_all = "snake_case", deny_unknown_fields)]
 pub struct ExcludedApplicationSettings {
     pub applications: Vec<ExcludedApplication>,
+}
+
+// ---------------------------------------------------------------------------
+// Retired keys
+// ---------------------------------------------------------------------------
+
+/// The keys the native schema has retired: the .NET fields this port never
+/// read (its version marker, the keyboard toggle, the main-window and app-theme
+/// switches, the six shortcuts, the update-check flags) and the two native
+/// fields dropped along with them. A file that still carries one loads; it is
+/// not written back.
+const RETIRED_KEYS: &[&str] = &[
+    "version",
+    "enable_keyboard",
+    "show_main_window",
+    "app_theme",
+    "move_up_shortcut",
+    "move_down_shortcut",
+    "move_left_shortcut",
+    "move_right_shortcut",
+    "cycle_layouts_shortcut",
+    "start_stop_shortcut",
+    "is_version3000_message_shown",
+    "check_for_new_version",
+    "run_as_admin",
+    "mouse_hover_animation",
+    // `ExcludedApplication`'s .NET field; this port filters on the mouse only
+    "keyboard",
+];
+
+/// Keys whose values are user data, so the strip pass leaves them alone.
+const OPAQUE_KEYS: &[&str] = &["screens_layouts"];
+
+/// Reads a versioned document held in memory the way a store reads a file: the
+/// version marker and the retired keys are dropped before the strict struct
+/// sees it. The probes pin the shipped fixtures through this, where no store
+/// path is in play.
+#[cfg(test)]
+pub(crate) fn parse_native<T: de::DeserializeOwned>(text: &str) -> Option<T> {
+    let mut value: serde_json::Value = serde_json::from_str(config::strip_bom(text)).ok()?;
+    value.as_object_mut()?.remove(config::VERSION_KEY);
+    config::strip_keys(&mut value, RETIRED_KEYS, OPAQUE_KEYS);
+    serde_json::from_value(value).ok()
 }
 
 // ---------------------------------------------------------------------------
 // Paths and loading
 // ---------------------------------------------------------------------------
 
-/// `%USERPROFILE%\.warp` (falls back to `$HOME` for tests on Linux).
-pub fn user_data_root() -> PathBuf {
+/// `%USERPROFILE%`, falling back to `$HOME` for tests on Linux.
+fn home_dir() -> PathBuf {
     std::env::var_os("USERPROFILE")
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
         .unwrap_or_else(|| PathBuf::from("."))
-        .join(".warp")
+}
+
+/// `%USERPROFILE%\.warp` (falls back to `$HOME` for tests on Linux).
+pub fn user_data_root() -> PathBuf {
+    home_dir().join(".warp")
 }
 
 /// `%USERPROFILE%\.warp\snapit` — shared with Warp Station.
 pub fn snapit_root() -> PathBuf {
     user_data_root().join("snapit")
+}
+
+/// `%USERPROFILE%\.devtools\snapit` — the pre-suite folder the .NET companion
+/// kept `Settings.json` and the layouts in.
+fn legacy_snapit_dir() -> PathBuf {
+    home_dir().join(".devtools").join("snapit")
 }
 
 /// The native files this build writes.
@@ -603,6 +650,89 @@ pub fn install_defaults_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
         .join("settings")
         .join("snapit")
+}
+
+/// Moves the pre-suite `~/.devtools/snapit` folder into the shared
+/// `~/.warp/snapit` one, the way `warpui_kit_platform::paths::adopt_legacy_dir`
+/// does: a missing target renames the whole folder, an existing one moves its
+/// children over — the new layout wins a file collision, a folder collision
+/// keeps both sides — and a missing legacy folder is a no-op, so this runs on
+/// every start. It runs before the seed: a seeded `settings.json` would block
+/// Warp Station's own `.devtools` merge and strand the old files.
+fn adopt_legacy_snapit() {
+    adopt_legacy_dir(&legacy_snapit_dir(), &snapit_root());
+}
+
+/// The testable body of [`adopt_legacy_snapit`].
+fn adopt_legacy_dir(legacy: &Path, target: &Path) {
+    if !legacy.is_dir() || legacy == target {
+        return;
+    }
+    if !target.exists() {
+        // the suite root may not exist yet on a machine whose only SnapIt
+        // data is the pre-suite folder; rename needs the parent in place
+        if let Some(parent) = target.parent()
+            && let Err(err) = fs::create_dir_all(parent)
+        {
+            log::line(&format!("could not create {}: {err}", parent.display()));
+            return;
+        }
+        match fs::rename(legacy, target) {
+            Ok(()) => log::line(&format!(
+                "moved the pre-suite SnapIt folder {} to {}",
+                legacy.display(),
+                target.display()
+            )),
+            Err(err) => log::line(&format!(
+                "could not move the pre-suite SnapIt folder {}: {err}",
+                legacy.display()
+            )),
+        }
+        return;
+    }
+    let Ok(entries) = fs::read_dir(legacy) else {
+        return;
+    };
+    let mut moved = 0usize;
+    let mut kept = false;
+    for entry in entries.flatten() {
+        let source = entry.path();
+        let destination = target.join(entry.file_name());
+        if destination.exists() {
+            if source.is_dir() {
+                // a folder collision could hold live layouts — keep both
+                // sides for a manual pass instead of deleting either
+                log::line(&format!(
+                    "keeping the pre-suite {}: {} already exists",
+                    source.display(),
+                    destination.display()
+                ));
+                kept = true;
+                continue;
+            }
+            // the new layout wins: the pre-suite copy is superseded
+            let _ = fs::remove_file(&source);
+            continue;
+        }
+        match fs::rename(&source, &destination) {
+            Ok(()) => moved += 1,
+            Err(err) => log::line(&format!(
+                "could not move the pre-suite {}: {err}",
+                source.display()
+            )),
+        }
+    }
+    if moved > 0 {
+        log::line(&format!(
+            "moved {moved} pre-suite item(s) into {}",
+            target.display()
+        ));
+    }
+    if !kept {
+        // remove_dir only succeeds once the folder is empty: a leftover keeps
+        // the legacy folder for the next start
+        let _ = fs::remove_dir(legacy);
+    }
 }
 
 fn copy_missing(source: &Path, destination: &Path) {
@@ -663,7 +793,23 @@ pub fn seed_from_install_defaults() {
 
 fn read_legacy_value(path: &Path) -> Option<serde_json::Value> {
     let text = fs::read_to_string(path).ok()?;
-    serde_json::from_str(&text).ok()
+    serde_json::from_str(config::strip_bom(&text)).ok()
+}
+
+/// `settings.json`'s store: the retired keys are stripped before the strict
+/// structs see the document.
+fn settings_store(path: PathBuf) -> config::Store<Settings> {
+    config::Store::new(path)
+        .retired(RETIRED_KEYS)
+        .opaque(OPAQUE_KEYS)
+}
+
+fn excluded_store(path: PathBuf) -> config::Store<ExcludedApplicationSettings> {
+    config::Store::new(path).retired(RETIRED_KEYS)
+}
+
+fn layout_store(path: PathBuf) -> config::Store<Layout> {
+    config::Store::new(path).retired(RETIRED_KEYS)
 }
 
 fn import_settings(path: &Path) -> Option<Settings> {
@@ -699,6 +845,7 @@ fn import_settings(path: &Path) -> Option<Settings> {
             ("HoldToDisable", "hold_to_disable"),
         ],
     );
+    config::strip_keys(&mut value, RETIRED_KEYS, OPAQUE_KEYS);
     serde_json::from_value(value).ok()
 }
 
@@ -721,6 +868,7 @@ fn import_excluded(path: &Path) -> Option<ExcludedApplicationSettings> {
             );
         }
     }
+    config::strip_keys(&mut value, RETIRED_KEYS, &[]);
     serde_json::from_value(value).ok()
 }
 
@@ -739,6 +887,7 @@ fn import_layout(path: &Path) -> Option<Layout> {
             );
         }
     }
+    config::strip_keys(&mut value, RETIRED_KEYS, &[]);
     serde_json::from_value(value).ok()
 }
 
@@ -775,51 +924,12 @@ pub fn write_atomically(path: &Path, contents: &str) -> std::io::Result<()> {
     Ok(())
 }
 
-/// The engine's one live copy of `settings.json`. Reads deref to [`Settings`];
-/// mutations go through [`update`](Self::update), which applies and persists
-/// as one step — a mutation cannot forget its write, and a crash mid-write
-/// cannot truncate the file both implementations read. The settings change
-/// by user action only (rare clicks), so the write rides the mutation
-/// straight through instead of a debounce timer.
-pub struct SettingsStore {
-    path: PathBuf,
-    settings: Settings,
-}
-
-impl SettingsStore {
-    /// Wraps an already-loaded settings value at the given path — the engine
-    /// (Windows-only) takes the `Config`'s read, and the tests aim the store
-    /// at temp files.
-    #[allow(dead_code)]
-    pub(crate) fn at(path: PathBuf, settings: Settings) -> Self {
-        Self { path, settings }
-    }
-
-    /// Applies `mutate` to the live settings and writes the file before
-    /// returning. An unwritable file leaves the in-memory value applied and
-    /// the failure in the log: the engine keeps working this session.
-    pub fn update(&mut self, mutate: impl FnOnce(&mut Settings)) {
-        mutate(&mut self.settings);
-        if let Err(err) = config::Store::<Settings>::new(self.path.clone()).save(&self.settings) {
-            log::line(&format!("could not write {}: {err}", self.path.display()));
-        }
-    }
-}
-
-impl std::ops::Deref for SettingsStore {
-    type Target = Settings;
-
-    fn deref(&self) -> &Settings {
-        &self.settings
-    }
-}
-
 /// Reads `settings.json`; an old `Settings.json` is imported once, then
 /// retired. A missing file gets the defaults written.
 pub fn load_settings() -> Settings {
     let path = settings_file();
     let legacy = legacy_settings_file();
-    let store = config::Store::<Settings>::new(path.clone());
+    let store = settings_store(path.clone());
 
     if !path.exists() {
         if legacy.exists() {
@@ -870,7 +980,7 @@ pub fn load_settings() -> Settings {
 pub fn load_excluded_applications() -> Vec<ExcludedApplication> {
     let path = excluded_applications_file();
     let legacy = legacy_excluded_applications_file();
-    let store = config::Store::<ExcludedApplicationSettings>::new(path.clone());
+    let store = excluded_store(path.clone());
 
     if !path.exists() {
         if legacy.exists() {
@@ -943,7 +1053,7 @@ pub fn load_layouts() -> Vec<Layout> {
             if path.extension().is_none_or(|ext| ext != "json") {
                 continue;
             }
-            let store = config::Store::<Layout>::new(path.clone());
+            let store = layout_store(path.clone());
             match store.load() {
                 Ok(layout) => layouts.push(layout),
                 Err(err) if err.needs_import() => {
@@ -973,6 +1083,7 @@ pub struct Config {
 
 impl Config {
     pub fn load() -> Self {
+        adopt_legacy_snapit();
         seed_from_install_defaults();
         Self {
             settings: load_settings(),
@@ -1062,7 +1173,7 @@ mod tests {
     #[test]
     fn parses_shipped_settings() {
         let text = include_str!("../packaging/windows/settings/snapit/settings.json");
-        let settings: Settings = serde_json::from_str(text).expect("settings parse");
+        let settings: Settings = parse_native(text).expect("settings parse");
         assert!(settings.enable_mouse);
         assert!(!settings.drag_by_title);
         assert_eq!(settings.mouse_button, MouseButton::Middle);
@@ -1078,7 +1189,7 @@ mod tests {
     fn parses_shipped_layout() {
         let text =
             include_str!("../packaging/windows/settings/snapit/layouts/3PartHorizontal.json");
-        let layout: Layout = serde_json::from_str(text).expect("layout parse");
+        let layout: Layout = parse_native(text).expect("layout parse");
         assert_eq!(layout.name, "3 Part Horizontal");
         assert_eq!(layout.size.width, 2752.0);
         assert_eq!(layout.layout_lines.len(), 4);
@@ -1236,31 +1347,6 @@ mod tests {
     }
 
     #[test]
-    fn settings_store_updates_persist_and_reload() {
-        let dir = std::env::temp_dir().join(format!("snapit-store-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("settings.json");
-
-        let mut store = SettingsStore::at(path.clone(), Settings::default());
-        assert!(store.enable_mouse, "the store reads like the settings");
-        store.update(|settings| {
-            settings.enable_mouse = false;
-            settings.mouse_button = MouseButton::Middle;
-        });
-
-        // the mutation is on disk before update returns, as versioned
-        // snake_case JSON
-        let text = fs::read_to_string(&path).unwrap();
-        assert!(text.contains("\"enable_mouse\": false"), "{text}");
-        assert!(text.contains("\"schema_version\": 1"), "{text}");
-        let reread = SettingsStore::at(path, serde_json::from_str(&text).unwrap());
-        assert!(!reread.enable_mouse);
-        assert_eq!(reread.mouse_button, MouseButton::Middle);
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
     fn the_old_settings_file_imports_once() {
         let dir = std::env::temp_dir().join(format!("snapit-import-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
@@ -1273,12 +1359,22 @@ mod tests {
                 "MouseButton": "XButton1",
                 "ScreensLayouts": {"\\\\.\\DISPLAY1": "guid"},
                 "DeactivedScreens": ["\\\\.\\DISPLAY2"],
+                "Version": "2.0",
+                "EnableKeyboard": true,
+                "ShowMainWindow": true,
+                "AppTheme": 1,
+                "MoveUpShortcut": "Ctrl + Alt + Up",
+                "CycleLayoutsShortcut": "Ctrl + Alt + C",
+                "IsVersion3000MessageShown": true,
+                "CheckForNewVersion": true,
                 "RunAsAdmin": true,
+                "MouseHoverAnimation": true,
                 "Theme": {"HighlightColor": "#C8000000", "BorderThickness": "1"}
             }"##,
         )
         .unwrap();
 
+        // every .NET-only key above is retired: the import must still land
         let settings = import_settings(&path).expect("imports");
         assert!(!settings.enable_mouse);
         assert_eq!(settings.mouse_button, MouseButton::XButton1);
@@ -1287,13 +1383,85 @@ mod tests {
             Some(&"guid".to_string())
         );
         assert_eq!(settings.deactivated_screens, vec!["\\\\.\\DISPLAY2"]);
-        assert!(settings.run_as_admin);
         assert_eq!(settings.theme.border_thickness, 1.0);
 
         let json = serde_json::to_string(&settings).unwrap();
         assert!(json.contains("\"deactivated_screens\""));
         assert!(json.contains("\"x_button1\""));
         assert!(!json.contains("DeactivedScreens"));
+        for retired in [
+            "version",
+            "enable_keyboard",
+            "run_as_admin",
+            "mouse_hover_animation",
+        ] {
+            assert!(
+                !json.contains(retired),
+                "{retired} is not written back: {json}"
+            );
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_old_settings_file_imports_with_a_bom() {
+        let dir = std::env::temp_dir().join(format!("snapit-import-bom-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("Settings.json");
+        // the .NET app wrote these with a BOM; the importer must still read it
+        fs::write(
+            &path,
+            "\u{feff}{\"EnableMouse\": false, \"MouseButton\": \"XButton2\"}",
+        )
+        .unwrap();
+
+        let settings = import_settings(&path).expect("imports a BOM-prefixed file");
+        assert!(!settings.enable_mouse);
+        assert_eq!(settings.mouse_button, MouseButton::XButton2);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_older_native_file_with_retired_keys_still_loads() {
+        let dir = std::env::temp_dir().join(format!("snapit-retired-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+        // a file this port wrote before the fields were dropped: the retired
+        // keys are stripped on read instead of refused
+        fs::write(
+            &path,
+            r##"{
+                "schema_version": 1,
+                "enable_mouse": false,
+                "run_as_admin": true,
+                "mouse_hover_animation": true,
+                "version": "2.0",
+                "enable_keyboard": true,
+                "move_up_shortcut": "Ctrl + Alt + Up"
+            }"##,
+        )
+        .unwrap();
+
+        let settings = settings_store(path).load().expect("an old file loads");
+        assert!(!settings.enable_mouse, "the live keys still apply");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_unknown_key_is_refused() {
+        let dir = std::env::temp_dir().join(format!("snapit-unknown-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+        fs::write(&path, r#"{"schema_version": 1, "enabel_mouse": false}"#).unwrap();
+
+        let err = settings_store(path)
+            .load()
+            .expect_err("a mistyped key is reported, not ignored");
+        assert!(matches!(err, config::Error::Json(_)), "{err}");
+        assert!(err.to_string().contains("unknown field"), "{err}");
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -1305,7 +1473,7 @@ mod tests {
         let layout_path = dir.join("layout.json");
         fs::write(
             &layout_path,
-            r#"{"Name": "x", "Size": "100,100",
+            r#"{"Version": "2.0", "Name": "x", "Size": "100,100",
                 "LayoutLines": [{"Point": "1,2", "Size": "0,3", "SplitDirection": "Vertical"}]}"#,
         )
         .unwrap();
@@ -1322,7 +1490,9 @@ mod tests {
         let excluded_path = dir.join("excluded.json");
         fs::write(
             &excluded_path,
-            r#"{"Applications": [{"Keyword": "chrome", "MatchRule": "Contains", "Mouse": true}]}"#,
+            r#"{"Version": "2.0", "Applications": [
+                {"Keyword": "chrome", "MatchRule": "Contains", "Mouse": true, "Keyboard": true}
+            ]}"#,
         )
         .unwrap();
         let excluded = import_excluded(&excluded_path).expect("exclusions import");
@@ -1330,6 +1500,54 @@ mod tests {
         let json = serde_json::to_string(&excluded).unwrap();
         assert!(json.contains("\"applications\""));
         assert!(json.contains("\"contains\""));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_pre_suite_folder_is_renamed_into_the_suite_tree() {
+        let dir = std::env::temp_dir().join(format!("snapit-adopt-rename-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let legacy = dir.join(".devtools").join("snapit");
+        let target = dir.join(".warp").join("snapit");
+        fs::create_dir_all(&legacy).unwrap();
+        fs::write(legacy.join("Settings.json"), "{}").unwrap();
+
+        adopt_legacy_dir(&legacy, &target);
+
+        assert!(target.join("Settings.json").is_file());
+        assert!(!legacy.exists(), "the legacy folder moved whole");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_existing_suite_folder_absorbs_the_pre_suite_children() {
+        let dir = std::env::temp_dir().join(format!("snapit-adopt-merge-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let legacy = dir.join(".devtools").join("snapit");
+        let target = dir.join(".warp").join("snapit");
+        fs::create_dir_all(&legacy).unwrap();
+        fs::create_dir_all(&target).unwrap();
+        fs::write(legacy.join("Settings.json"), "old").unwrap();
+        fs::write(legacy.join("settings.json"), "old").unwrap();
+        fs::write(target.join("settings.json"), "new").unwrap();
+        fs::create_dir_all(legacy.join("layouts")).unwrap();
+        fs::create_dir_all(target.join("layouts")).unwrap();
+
+        adopt_legacy_dir(&legacy, &target);
+
+        assert_eq!(
+            fs::read_to_string(target.join("Settings.json")).unwrap(),
+            "old"
+        );
+        assert_eq!(
+            fs::read_to_string(target.join("settings.json")).unwrap(),
+            "new",
+            "the suite layout wins"
+        );
+        assert!(
+            legacy.join("layouts").is_dir(),
+            "a folder collision keeps both sides"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

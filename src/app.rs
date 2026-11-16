@@ -33,8 +33,8 @@ use crate::zones::MonitorZones;
 static ENGINE_WINDOW: AtomicIsize = AtomicIsize::new(0);
 
 /// Keeps the named mutex alive for the lifetime of the process. The name is
-/// deliberately different from the .NET companion's mutex so both builds can
-/// be started side by side while testing.
+/// the single-instance key: a second launch exits quietly instead of
+/// installing a second set of global hooks.
 struct InstanceGuard(HANDLE);
 
 impl InstanceGuard {

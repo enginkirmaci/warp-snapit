@@ -1,6 +1,6 @@
 //! SnapIt — a Windows zone snapper, ported from the .NET `Tools.SnapIt`
-//! companion (vendored in Warp Station). The .NET app stays as-is; this crate is
-//! a separate, standalone Rust implementation that reads the same settings
+//! companion Warp Station used to vendor. The companion is retired; this crate
+//! is the standalone implementation, and Warp Station reads the same settings
 //! and layout files.
 //!
 //! The shared modules (geometry, settings, zone math, rendering) compile on

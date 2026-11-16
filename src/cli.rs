@@ -1,8 +1,8 @@
-//! Command-line contract shared with the .NET companion.
+//! Command-line contract with Warp Station.
 //!
-//! Warp Station launches the companion with `--parent <pid>`; the parent watcher
-//! exits when Warp Station dies. `--dump-zones` is a Rust-port extra for checking
-//! the layout math against the current monitor setup.
+//! Warp Station launches warp-snapit with `--parent <pid>`; the parent watcher
+//! exits when Warp Station dies. `--dump-zones` is a diagnostic extra for
+//! checking the layout math against the current monitor setup.
 
 use std::ffi::OsString;
 
@@ -20,7 +20,7 @@ pub enum Action {
 }
 
 pub const USAGE: &str = "\
-warp-snapit — Windows zone snapper (Rust port of the .NET SnapIt companion)
+warp-snapit — Windows zone snapper
 
 USAGE:
     warp-snapit [OPTIONS]
@@ -31,8 +31,8 @@ OPTIONS:
     -h, --help       Show this help
     -V, --version    Show the version
 
-Settings and layouts are shared with the .NET app in
-%USERPROFILE%\\.warp\\snapit.";
+Settings and layouts live in %USERPROFILE%\\.warp\\snapit, where Warp Station
+reads them too.";
 
 pub fn parse<I>(args: I) -> Result<Action, String>
 where

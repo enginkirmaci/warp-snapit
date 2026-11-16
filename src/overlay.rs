@@ -61,7 +61,7 @@ impl Overlay {
             &theme,
             &self.zones,
             hover,
-        );
+        )?;
         self.surface.present(&pixmap)
     }
 

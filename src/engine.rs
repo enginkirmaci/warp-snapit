@@ -25,7 +25,7 @@ use crate::hooks::{
 use crate::log;
 use crate::overlay::Overlay;
 use crate::settings::{
-    self, Config, ExcludedApplication, HoldKeyBehaviour, Layout, MouseButton, SettingsStore,
+    self, Config, ExcludedApplication, HoldKeyBehaviour, Layout, MouseButton, Settings,
 };
 use crate::win32;
 use crate::zones::Hover;
@@ -78,9 +78,9 @@ struct DragState {
 pub struct Engine {
     hwnd: HWND,
     runtime: Arc<Runtime>,
-    /// The live settings: reads deref, and any mutation goes through
-    /// `SettingsStore::update`, which lands the change on disk atomically.
-    settings: SettingsStore,
+    /// The settings read at startup. This app has no settings UI of its own —
+    /// Warp Station writes them — so the engine never needs to write them back.
+    settings: Settings,
     layouts: Vec<Layout>,
     excluded: Vec<ExcludedApplication>,
     overlays: Vec<Overlay>,
@@ -103,7 +103,7 @@ impl Engine {
         let mut engine = Self {
             hwnd,
             runtime,
-            settings: SettingsStore::at(settings::settings_file(), settings),
+            settings,
             layouts,
             excluded: excluded_applications,
             overlays: Vec::new(),
@@ -449,6 +449,15 @@ impl Engine {
         // The hook only posts an end for the configured button, so the left
         // button (whose drag needs the delayed placement) is a setting.
         let was_left = self.settings.mouse_button == MouseButton::Left;
+
+        log::line(&format!(
+            "drop on window {:#x}: {}x{} at ({}, {})",
+            active.hwnd.0 as usize,
+            rect.width(),
+            rect.height(),
+            rect.left,
+            rect.top,
+        ));
 
         if was_left {
             self.schedule_move(active.hwnd, rect, repeat);

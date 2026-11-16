@@ -10,10 +10,8 @@
   "disable_for_fullscreen": true,
   "disable_for_modal": true,
   "enable_automatic_window_cornering": false,
-  "run_as_admin": false,
   "screens_layouts": {},
   "deactivated_screens": [],
-  "mouse_hover_animation": false,
   "theme": {
     "highlight_color": "#C8000000",
     "overlay_color": "#32FFFFFF",

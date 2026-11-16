@@ -467,7 +467,7 @@ mod tests {
     use super::*;
 
     fn shipped_layout() -> Layout {
-        serde_json::from_str(include_str!(
+        crate::settings::parse_native(include_str!(
             "../packaging/windows/settings/snapit/layouts/3PartHorizontal.json"
         ))
         .expect("layout parse")

@@ -4,6 +4,7 @@
 //! shapes into a premultiplied RGBA pixmap with tiny-skia. The Windows layer
 //! copies that pixmap into a 32-bpp DIB and hands it to `UpdateLayeredWindow`.
 
+use anyhow::Context as _;
 use tiny_skia::{
     Color as SkColor, FillRule, LineCap, Paint, PathBuilder, Pixmap, Rect as SkRect, Stroke,
     Transform,
@@ -199,15 +200,23 @@ fn draw_screen_edges(pixmap: &mut Pixmap, width: i32, height: i32, color: Color,
     fill(pixmap, Rect::new(width - half, 0, width, height), color);
 }
 
-/// Renders one monitor's overlay. `hover` refers to `zones`.
+/// Renders one monitor's overlay. `hover` refers to `zones`. An allocation
+/// failure is an error the caller logs before skipping the frame, never a
+/// panic on a window-proc thread.
 pub fn render(
     width: u32,
     height: u32,
     theme: &Theme,
     zones: &MonitorZones,
     hover: Option<ZoneRef>,
-) -> Pixmap {
-    let mut pixmap = Pixmap::new(width.max(1), height.max(1)).expect("pixmap allocation");
+) -> anyhow::Result<Pixmap> {
+    let mut pixmap = Pixmap::new(width.max(1), height.max(1)).with_context(|| {
+        format!(
+            "could not allocate a {}x{} pixmap",
+            width.max(1),
+            height.max(1)
+        )
+    })?;
 
     let overlay = theme.overlay_color.with_opacity(theme.opacity);
     let highlight = theme.highlight_color.with_opacity(theme.opacity);
@@ -273,7 +282,7 @@ pub fn render(
         );
     }
 
-    pixmap
+    Ok(pixmap)
 }
 
 #[cfg(test)]
@@ -302,10 +311,17 @@ mod tests {
         ]
     }
 
+    fn shipped_layout() -> crate::settings::Layout {
+        crate::settings::parse_native(include_str!(
+            "../packaging/windows/settings/snapit/layouts/3PartHorizontal.json"
+        ))
+        .expect("layout parse")
+    }
+
     #[test]
     fn renders_area_fill_and_border() {
         let zones = MonitorZones::build(200, 100, None);
-        let pixmap = render(200, 100, &theme(), &zones, None);
+        let pixmap = render(200, 100, &theme(), &zones, None).expect("pixmap");
 
         let center = pixel(&pixmap, 100, 50);
         assert!(center[3] > 0, "centre should be translucent");
@@ -318,7 +334,7 @@ mod tests {
     #[test]
     fn hover_switches_to_highlight() {
         let zones = MonitorZones::build(200, 100, None);
-        let pixmap = render(200, 100, &theme(), &zones, Some(ZoneRef::Area(0)));
+        let pixmap = render(200, 100, &theme(), &zones, Some(ZoneRef::Area(0))).expect("pixmap");
         let center = pixel(&pixmap, 100, 50);
         assert_eq!(center[3], 200);
         assert!(center[0] < 10 && center[1] < 10 && center[2] < 10);
@@ -341,7 +357,7 @@ mod tests {
             ..MonitorZones::default()
         };
 
-        let pixmap = render(100, 100, &theme(), &zones, Some(ZoneRef::Overlay(1)));
+        let pixmap = render(100, 100, &theme(), &zones, Some(ZoneRef::Overlay(1))).expect("pixmap");
         let inside_mini = pixel(&pixmap, 42, 42);
         assert!(
             inside_mini[2] > 0,
@@ -351,12 +367,9 @@ mod tests {
 
     #[test]
     fn layout_split_lines_are_drawn() {
-        let layout: crate::settings::Layout = serde_json::from_str(include_str!(
-            "../packaging/windows/settings/snapit/layouts/3PartHorizontal.json"
-        ))
-        .unwrap();
+        let layout = shipped_layout();
         let zones = MonitorZones::build(2752, 1104, Some(&layout));
-        let pixmap = render(2752, 1104, &theme(), &zones, None);
+        let pixmap = render(2752, 1104, &theme(), &zones, None).expect("pixmap");
 
         // The first vertical split line is at x = 917.3333.
         let line = pixel(&pixmap, 917, 100);
@@ -369,13 +382,10 @@ mod tests {
 
     #[test]
     fn overlay_mini_is_drawn() {
-        let layout: crate::settings::Layout = serde_json::from_str(include_str!(
-            "../packaging/windows/settings/snapit/layouts/3PartHorizontal.json"
-        ))
-        .unwrap();
+        let layout = shipped_layout();
         let zones = MonitorZones::build(2752, 1104, Some(&layout));
         let mini = zones.overlays[0].mini;
-        let pixmap = render(2752, 1104, &theme(), &zones, None);
+        let pixmap = render(2752, 1104, &theme(), &zones, None).expect("pixmap");
 
         let x = (mini.left + mini.width() / 2) as u32;
         let y = (mini.top + mini.height() / 2) as u32;
