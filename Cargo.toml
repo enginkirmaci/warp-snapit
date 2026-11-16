@@ -32,3 +32,12 @@ windows = { version = "0.62", features = [
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_WindowsAndMessaging",
 ] }
+
+# Release profile, shared with the suite (warp-suite's root manifest carries the
+# same three keys): thin LTO, one codegen unit and no symbol table. Measured on
+# these apps in 2026-11: about -30% on disk and -18% in the release tarball, with
+# startup, idle CPU and resident memory unchanged.
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
