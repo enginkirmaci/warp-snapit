@@ -1,8 +1,8 @@
-//! `-V` answers with the same build line the About screen shows, so a support
+//! `-V` answers with the same version line the About screen shows, so a support
 //! report and the About card never disagree.
 
 #[test]
-fn the_version_line_carries_the_build() {
+fn the_version_line_carries_the_commit() {
     let output = std::process::Command::new(env!("CARGO_BIN_EXE_warp-snapit"))
         .arg("--version")
         .output()
@@ -14,13 +14,12 @@ fn the_version_line_carries_the_build() {
     assert_eq!(
         line,
         format!(
-            "warp-snapit {} (build {} · {}) · {}",
+            "warp-snapit {} ({}) · {}",
             env!("CARGO_PKG_VERSION"),
-            env!("WARP_SUITE_BUILD"),
             env!("WARP_SUITE_COMMIT"),
             env!("WARP_SUITE_CHANNEL")
         ),
-        "the version line is the build line"
+        "the version line is the support line"
     );
     // A plain `cargo test` build has no release script behind it and says so.
     assert!(

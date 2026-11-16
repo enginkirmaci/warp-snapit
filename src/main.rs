@@ -17,12 +17,11 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Action::Version => {
-            // The same build line the About screen shows: one format for a
+            // The same version line the About screen shows: one format for a
             // support report, whatever the user pasted.
             println!(
-                "warp-snapit {} (build {} · {}) · {}",
+                "warp-snapit {} ({}) · {}",
                 env!("CARGO_PKG_VERSION"),
-                env!("WARP_SUITE_BUILD"),
                 env!("WARP_SUITE_COMMIT"),
                 env!("WARP_SUITE_CHANNEL")
             );
