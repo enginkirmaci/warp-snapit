@@ -1,8 +1,8 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-label="Warp Snapit">
   <defs>
     <linearGradient id="g" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0" stop-color="#3A3C40"/>
-      <stop offset="1" stop-color="#141517"/>
+      <stop offset="0" stop-color="#FFFFFF"/>
+      <stop offset="1" stop-color="#F2F3F4"/>
     </linearGradient>
     <filter id="s" x="-20%" y="-20%" width="140%" height="140%">
       <feDropShadow dx="0" dy="2" stdDeviation="2.2" flood-color="#000000" flood-opacity="0.24"/>
@@ -14,6 +14,6 @@
       <rect x="21.5" y="71.5" width="35" height="35" rx="8"/>
       <rect x="71.5" y="71.5" width="35" height="35" rx="8"/>
     </g>
-    <rect x="79.5" y="13.5" width="35" height="35" rx="8" fill="#F2F3F4"/>
+    <rect x="79.5" y="13.5" width="35" height="35" rx="8" fill="#777A7D"/>
   </g>
 </svg>
