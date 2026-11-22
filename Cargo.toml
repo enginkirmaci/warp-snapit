@@ -1,6 +1,6 @@
 [package]
 name = "warp-snapit"
-version = "0.1.9"
+version = "0.1.10"
 edition = "2024"
 description = "SnapIt — Windows zone snapper (Rust port of Warp Station's Tools.SnapIt companion)"
 license = "GPL-3.0"
@@ -32,6 +32,21 @@ windows = { version = "0.62", features = [
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_WindowsAndMessaging",
 ] }
+
+# Dev/test profile: line tables only.
+#
+# This must stay identical to warp-suite's root [profile.dev]: cargo keys a
+# crate's fingerprint on the resolved profile, so a different debuginfo setting
+# here makes every shared dependency compile a second time instead of reusing
+# the artifact the suite build already put in the shared target directory.
+# Full debuginfo=2 also puts ~1 GB of DWARF into the app binary and dominates
+# link time. line-tables-only keeps file:line in panic backtraces — including
+# gpui frames — at a fraction of the bytes, and [profile.test] inherits it, so
+# the probes get the same treatment. Set debug = 2 here temporarily when a
+# session needs gdb/lldb variable inspection; that rebuild only touches the dev
+# fingerprints.
+[profile.dev]
+debug = "line-tables-only"
 
 # Release profile, shared with the suite (warp-suite's root manifest carries the
 # same three keys): thin LTO, one codegen unit and no symbol table. Measured on
