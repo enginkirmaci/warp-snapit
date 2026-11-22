@@ -1,31 +1,60 @@
 # warp-snapit
 
-Standalone Rust port of the Windows zone-snapper companion. The .NET original
-(`Tools.SnapIt`) lives in the [SnapIt](https://github.com/enginkirmaci/SnapIt)
-repo and was vendored into
-[Warp Station](https://github.com/enginkirmaci/warp-station) (`src/Tools.SnapIt`)
-before the C# companion was removed; `warp-snapit.exe` is the distributed
-binary.
+A Windows zone snapper: drag a window's title bar, see the layout zones on
+every monitor, and drop the window into the zone under the pointer. A Rust port
+of the retired .NET `Tools.SnapIt` companion.
 
-Distributed through [warp-suite](https://github.com/enginkirmaci/warp-suite)
-releases (Windows-only; the suite skips it on Linux).
+Part of the [warp suite](https://github.com/enginkirmaci/warp-suite). Windows
+only.
+
+## Install
+
+The normal way is the suite bundle, which installs every warp app at once.
+Download `warp-suite-<version>-windows-x64.zip` from the
+[suite release](https://github.com/enginkirmaci/warp-suite/releases), extract
+it, and run `install.cmd`. It installs under
+`%LOCALAPPDATA%\Programs\warp-suite` with a Start Menu folder. The same ZIP is
+portable: run the executables under `apps\` without installing.
+
+warp-snapit also ships on its own as a portable zip on
+[this repository's releases](https://github.com/enginkirmaci/warp-snapit/releases).
+There is no installer: the zip holds `warp-snapit.exe` and the default settings
+seed.
+
+The suite skips this app on Linux, and so does its Linux bundle.
+
+## Run
+
+```sh
+# Windows
+cargo build --release
+target\release\warp-snapit.exe --parent <warp-station pid>
+
+# Print the monitor/layout/zone math without starting the engine
+target\release\warp-snapit.exe --dump-zones
+
+# Linux: the shared math and settings tests only (the engine is Windows-only)
+cargo test
+```
+
+Warp Station launches it with `--parent <pid>`, so it exits when Station does.
+The `snapit.executable` setting in Warp Station names the exe.
 
 ## What it does
 
-- Hooks the mouse and keyboard globally (low-level Win32 hooks).
+- Hooks the mouse and keyboard globally with low-level Win32 hooks.
 - Detects a drag of the foreground window's title bar.
-- Shows one click-through overlay per active monitor with the same layout
-  zones as the .NET app.
+- Shows one click-through overlay per active monitor with the same layout zones
+  as the .NET app.
 - Highlights the zone under the pointer and places the window there on
   release. `Esc` cancels.
-- Optionally applies `DWMWCP_DONOTROUND` to newly shown windows
-  (`EnableAutomaticWindowCornering`).
+- Optionally applies `DWMWCP_DONOTROUND` to newly shown windows.
 - Exits with Warp Station when launched with `--parent <pid>`.
 
 ## Shared configuration
 
-The port reads the versioned snake_case files; Warp Station reads the same
-layouts:
+warp-snapit and [Warp Station](https://github.com/enginkirmaci/warp-station)
+read the same versioned snake_case files:
 
 ```
 %USERPROFILE%\.warp\snapit\settings.json
@@ -34,48 +63,32 @@ layouts:
 ```
 
 The old .NET-shaped `Settings.json`, `ExcludedApplicationSettings.json` and
-PascalCase layouts are imported once, rewritten native, then retired. The
-readable value quirks stay: numbers may be strings, points/sizes are `"x,y"`,
-colours are `"#AARRGGBB"`, and `AreaPadding`/`BorderThickness` may be a number
-or a thickness string. The schema contract is
-[`../../docs/agents/settings-schema.md`](../../docs/agents/settings-schema.md).
-Missing user files are seeded from `<exe dir>\settings\snapit`, just like the
-.NET companion (the `release` workflow stages the default seed next to the
-exe).
+PascalCase layouts are imported once, rewritten native, then retired. Missing
+user files are seeded from `<exe dir>\settings\snapit`, and the `release`
+workflow stages that default seed next to the exe.
 
-## Build and run
+`snapit.log` in the settings folder records startup, hook and overlay failures.
+
+## Siblings
+
+| App | What it adds |
+| --- | --- |
+| [warp-station](https://github.com/enginkirmaci/warp-station) | the workbench that launches this app and reads the same layouts |
+| [warp-agent](https://github.com/enginkirmaci/warp-agent) | the chat client |
+| [warp-notes](https://github.com/enginkirmaci/warp-notes) | per-repo markdown notes |
+| [warp-pomodoro](https://github.com/enginkirmaci/warp-pomodoro) | the focus timer |
+| [warp-flow](https://github.com/enginkirmaci/warp-flow) | the workflow engine |
+
+## Build and package
 
 ```sh
-# Linux: shared math/settings tests only (the engine is Windows-only)
-cargo test
-
-# Windows
 cargo build --release
-target\release\warp-snapit.exe --parent <warp-station pid>
-
-# Print the monitor/layout/zone math without starting the engine
-target\release\warp-snapit.exe --dump-zones
 ```
 
-`warp-snapit.exe` uses the mutex `Local\DevTools.SnapIt.Rust`. The .NET
-companion used a different mutex, but it cannot read the native settings; its
-old files are importer input only, and two global hooks at once are not
-recommended.
+The `release` workflow runs on `windows-latest` and stages the portable zip:
+`warp-snapit.exe` plus the default settings seed. The assets stay here under
+`packaging/`.
 
-## Implementation notes
+## License
 
-- `geometry`, `settings`, `zones`, `render` and `cli` are platform-neutral and
-  unit tested on Linux. `zones` is a direct port of the .NET `FindRectangle`
-  algorithm.
-- The overlay UI is not Avalonia: `overlay` creates layered Win32 windows and
-  `render` draws the areas, borders, mini overlays and merged-zone icon into a
-  `tiny-skia` pixmap, which `win32::LayerSurface` uploads with
-  `UpdateLayeredWindow`.
-- The engine thread owns all windows and processes coalesced hook messages
-  (`WM_APP_DRAG_START` / `MOUSE_MOVE` / `DRAG_END` / `CANCEL`). Mouse moves
-  never block the hook threads.
-- The left-button placement is delayed by 100 ms with a one-shot `WM_TIMER`,
-  and repeated when the window crosses monitors with different DPI, matching
-  `SnapManager.MoveWindow`.
-- `snapit.log` in the settings folder records startup, hook and overlay
-  failures; the release binary is a console-subsystem executable.
+GPL-3.0. See [LICENSE](LICENSE).
