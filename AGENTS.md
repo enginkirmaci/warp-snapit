@@ -1,7 +1,7 @@
 # warp-snapit — agent instructions
 
-Read [`../../AGENTS.md`](../../AGENTS.md) first. This file adds only the
-app-specific facts. The user-facing description is in
+Read [`../warp-suite/AGENTS.md`](../warp-suite/AGENTS.md) first. This file adds
+only the app-specific facts. The user-facing description is in
 [`README.md`](README.md).
 
 ## Shape
@@ -54,7 +54,7 @@ stages the default seed next to the exe.
 
 Changing a field, a file name or the settings location is a cross-app contract
 change: update Warp Station in the same commit. The schema contract is
-[`../../docs/agents/settings-schema.md`](../../docs/agents/settings-schema.md).
+[`../warp-suite/docs/agents/settings-schema.md`](../warp-suite/docs/agents/settings-schema.md).
 
 ## Engine notes
 
