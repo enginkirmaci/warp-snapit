@@ -308,15 +308,30 @@ pub fn is_fullscreen(info: &WindowInfo) -> bool {
     desktop_rect().is_some_and(|desktop| desktop == info.rect)
 }
 
-pub fn move_window(hwnd: HWND, rect: Rect) {
+/// Places `hwnd` on `rect`, un-minimising it first.
+///
+/// The result is returned, not dropped: it is the one thing that separates "the
+/// snap ran" from "the snap was a no-op" in the log. `SWP_ASYNCWINDOWPOS` means
+/// another thread owns the window, so `Ok(())` only means the request was
+/// posted — it is **not** proof of the final geometry, which is why the caller
+/// logs the requested rect rather than reading one back.
+pub fn move_window(hwnd: HWND, rect: Rect) -> Result<()> {
     if rect.width() <= 0 || rect.height() <= 0 {
-        return;
+        return Err(anyhow!(
+            "refusing to place a window on an empty {}x{} rectangle",
+            rect.width(),
+            rect.height()
+        ));
     }
     // SAFETY: `hwnd` is a live top-level window the engine moves on the
-    // caller's behalf; both calls only change position, size, visibility.
+    // caller's behalf; both calls only change position, size, visibility, and
+    // the out-params are none.
     unsafe {
+        // A minimised window keeps its restored size; ShowWindow's own result
+        // only says whether it *was* visible before, so a failure is not
+        // reported — SetWindowPos below is the call whose result matters.
         let _ = ShowWindow(hwnd, SW_SHOWNORMAL);
-        let _ = SetWindowPos(
+        SetWindowPos(
             hwnd,
             Some(HWND_TOP),
             rect.left,
@@ -324,8 +339,9 @@ pub fn move_window(hwnd: HWND, rect: Rect) {
             rect.width(),
             rect.height(),
             SWP_SHOWWINDOW | windows::Win32::UI::WindowsAndMessaging::SWP_ASYNCWINDOWPOS,
-        );
+        )
     }
+    .map_err(|err| anyhow!("SetWindowPos failed: {err}"))
 }
 
 pub fn extended_frame_bounds(hwnd: HWND) -> Option<Rect> {

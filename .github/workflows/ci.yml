@@ -48,3 +48,31 @@ jobs:
 
       - name: cargo test
         run: cargo test --locked
+
+  windows:
+    # The engine is Windows-only and every one of its modules is behind
+    # `#[cfg(windows)]`, so the Linux job above compiles none of it: a type
+    # error in `engine`, `hooks`, `overlay`, `win32` or `cornering` reached the
+    # release workflow instead of CI. This job is the gate that actually sees
+    # those modules.
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Read the pinned channel
+        id: toolchain
+        shell: bash
+        run: echo "channel=$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)" >> "$GITHUB_OUTPUT"
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: ${{ steps.toolchain.outputs.channel }}
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: cargo clippy
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+      - name: cargo test
+        run: cargo test --locked

@@ -17,13 +17,13 @@ use windows::Win32::UI::HiDpi::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     DefWindowProcW, GWLP_USERDATA, GetWindowLongPtrW, PostMessageW, SetProcessDPIAware,
-    SetWindowLongPtrW, UnregisterClassW,
+    SetWindowLongPtrW, UnregisterClassW, WM_DPICHANGED,
 };
 use windows::core::{BOOL, w};
 
 use crate::cli::Cli;
 use crate::engine::{self, Engine};
-use crate::hooks::{Runtime, WM_APP_SHUTDOWN};
+use crate::hooks::{Runtime, WM_APP_DISPLAY_CHANGED, WM_APP_SHUTDOWN};
 use crate::log;
 use crate::parent_watch;
 use crate::settings::Config;
@@ -78,6 +78,11 @@ impl Drop for InstanceGuard {
 pub fn run(cli: Cli) -> Result<()> {
     enable_dpi_awareness();
 
+    // A failed settings read is reported by `settings::load_settings` itself
+    // (one named line each) and by `dump_zones` below. No `MessageBoxW` here:
+    // it is safe before the message loop, but Warp Station starts this process
+    // with `CREATE_NO_WINDOW` at login, so the box would block snapping behind
+    // a dialog nobody asked for on every boot. See `dump_zones`.
     let config = Config::load();
 
     if cli.dump_zones {
@@ -210,6 +215,34 @@ unsafe extern "system" fn overlay_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> windows::Win32::Foundation::LRESULT {
+    if message == WM_DPICHANGED {
+        // An overlay paints into a DIB sized for the DPI it was built at, and
+        // `MonitorZones` bakes that scale into the split bands, the padding and
+        // the layout lines: a scale change needs the overlay rebuilt, not
+        // resized. The engine owns that rebuild, and this window proc has no
+        // engine pointer, so post the engine a message rather than reaching
+        // into window state from here — the post is also what keeps the engine
+        // from destroying this window inside its own wndproc.
+        let raw = ENGINE_WINDOW.load(Ordering::Acquire);
+        if raw != 0 {
+            // SAFETY: `raw` is the engine window handle published by run();
+            // posting to it is safe whether or not the window still exists,
+            // and the message carries no pointers.
+            unsafe {
+                let _ = PostMessageW(
+                    Some(HWND(raw as *mut c_void)),
+                    WM_APP_DISPLAY_CHANGED,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            }
+        }
+        // Skip the default handling: it adopts the suggested rectangle from
+        // lparam, and the rebuild replaces this window with one sized to the
+        // new work area, so that resize would only flicker the old DIB.
+        return windows::Win32::Foundation::LRESULT(0);
+    }
+
     // SAFETY: the parameters are the ones the OS passed to this wndproc.
     unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
 }
@@ -240,6 +273,14 @@ unsafe extern "system" fn console_ctrl(_ctrl_type: u32) -> BOOL {
 }
 
 fn dump_zones(config: &Config) {
+    // The log line is invisible to the owner Warp Station launched
+    // (`CREATE_NO_WINDOW`), and this app has no window or toast to put a
+    // warning in; the terminal is the surface the CLI exists for. Print the
+    // collection failures above the layout they changed the meaning of.
+    for problem in &config.problems {
+        println!("settings: {problem}");
+    }
+
     let monitors = win32::monitors();
     if monitors.is_empty() {
         println!("No monitors found.");

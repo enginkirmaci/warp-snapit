@@ -13,14 +13,14 @@ use anyhow::Result;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{
     DefWindowProcW, GWLP_USERDATA, GetWindowLongPtrW, KillTimer, PostQuitMessage, SetTimer,
-    WM_DISPLAYCHANGE, WM_SETTINGCHANGE, WM_TIMER,
+    WM_DISPLAYCHANGE, WM_DPICHANGED, WM_SETTINGCHANGE, WM_TIMER,
 };
 
 use crate::cornering::Cornering;
 use crate::geometry::Rect;
 use crate::hooks::{
-    Hooks, Runtime, WM_APP_CANCEL, WM_APP_DRAG_END, WM_APP_DRAG_START, WM_APP_MOUSE_MOVE,
-    WM_APP_SHUTDOWN,
+    Hooks, Runtime, WM_APP_CANCEL, WM_APP_DISPLAY_CHANGED, WM_APP_DRAG_END, WM_APP_DRAG_START,
+    WM_APP_MOUSE_MOVE, WM_APP_SHUTDOWN,
 };
 use crate::log;
 use crate::overlay::Overlay;
@@ -98,6 +98,9 @@ impl Engine {
             settings,
             excluded_applications,
             layouts,
+            // already logged by `settings::load_settings`; `--dump-zones` is
+            // the surface that prints them, the engine only needs the values
+            ..
         } = config;
 
         let mut engine = Self {
@@ -403,7 +406,10 @@ impl Engine {
         // be older than the release point. Resolve the drop at the point the
         // button came up on before committing the target.
         let previous = self.drag.target;
-        if self.drag.detected && self.overlays.iter().any(Overlay::is_visible) {
+        // Read before the drag state is cleared below: a plain click never
+        // detected a window, and must not log like a drop that missed.
+        let detected = self.drag.detected;
+        if detected && self.overlays.iter().any(Overlay::is_visible) {
             self.select((x, y));
             // The release point can land a pixel outside the zone, or in an
             // area-padding gap, after the last move selected it. Keep the
@@ -423,9 +429,15 @@ impl Engine {
         self.hover = None;
 
         let (Some(active), Some(target)) = (active, target) else {
-            log::line(&format!(
-                "drop at ({x}, {y}) selected no zone; window stays put"
-            ));
+            // The hook posts a start and an end for every click on the
+            // configured button, and a click never gets past `detect`: with
+            // the default middle button that would be one log line per click.
+            // Only a drag that was actually detected is worth a line.
+            if detected {
+                log::line(&format!(
+                    "drop at ({x}, {y}) selected no zone; window stays put"
+                ));
+            }
             return;
         };
         if target.rect.is_empty() {
@@ -450,8 +462,11 @@ impl Engine {
         // button (whose drag needs the delayed placement) is a setting.
         let was_left = self.settings.mouse_button == MouseButton::Left;
 
+        // The move's own result is logged by `perform_move`, after the call.
+        // Logging the target here would say "drop on window …" for a snap that
+        // never happened, which is exactly the report this log is read for.
         log::line(&format!(
-            "drop on window {:#x}: {}x{} at ({}, {})",
+            "drop on window {:#x} requested: {}x{} at ({}, {})",
             active.hwnd.0 as usize,
             rect.width(),
             rect.height(),
@@ -570,10 +585,38 @@ impl Engine {
         self.drag_end(point.0, point.1);
     }
 
+    /// Places the window and logs the outcome of every attempt, after the call.
+    ///
+    /// `repeat` re-issues the placement for a window that crossed into a
+    /// monitor with a different DPI: Windows scales the first request from the
+    /// old DPI, so it has to be repeated for the target rect to land. Both
+    /// attempts are logged because either can be the one that fails.
     fn perform_move(pending: PendingMove) {
-        win32::move_window(pending.window, pending.rect);
-        if pending.repeat {
-            win32::move_window(pending.window, pending.rect);
+        let rect = pending.rect;
+        let attempts = if pending.repeat { 2 } else { 1 };
+        for attempt in 1..=attempts {
+            match win32::move_window(pending.window, rect) {
+                Ok(()) => log::line(&format!(
+                    "moved window {:#x} to {}x{} at ({}, {}) (attempt {attempt} of {attempts})",
+                    pending.window.0 as usize,
+                    rect.width(),
+                    rect.height(),
+                    rect.left,
+                    rect.top,
+                )),
+                Err(error) => {
+                    log::line(&format!(
+                        "could not move window {:#x} to {}x{} at ({}, {}): {error:#}",
+                        pending.window.0 as usize,
+                        rect.width(),
+                        rect.height(),
+                        rect.left,
+                        rect.top,
+                    ));
+                    // a failed first placement makes the DPI repeat pointless
+                    break;
+                }
+            }
         }
     }
 
@@ -586,6 +629,19 @@ impl Engine {
 
     fn display_changed(&mut self) {
         log::line("display configuration changed; rebuilding overlays");
+        self.rebuild_overlays();
+    }
+
+    /// A monitor's scale factor changed under the running overlays.
+    ///
+    /// The overlays are sized in physical pixels for the DPI they were built
+    /// at, and `MonitorZones` bakes that scale into the split bands, the padding
+    /// and the layout lines, while the DIB behind `UpdateLayeredWindow` has the
+    /// old pixel size. Windows only redraws what it is given, so without this
+    /// the zones stay wrong (stale hit targets and a stretched overlay) until
+    /// the next restart.
+    fn dpi_changed(&mut self) {
+        log::line("display scale changed; rebuilding overlays");
         self.rebuild_overlays();
     }
 }
@@ -662,6 +718,18 @@ pub unsafe extern "system" fn window_proc(
                 if wparam.0 == SPI_SETWORKAREA {
                     engine.display_changed();
                 }
+                return LRESULT(0);
+            }
+            // Windows sends WM_DPICHANGED to every top-level window of the
+            // thread. The engine window takes it directly; an overlay's copy
+            // posts WM_APP_DISPLAY_CHANGED here (see `app::overlay_proc`)
+            // because that window proc has no engine pointer.
+            WM_DPICHANGED => {
+                engine.dpi_changed();
+                return LRESULT(0);
+            }
+            WM_APP_DISPLAY_CHANGED => {
+                engine.dpi_changed();
                 return LRESULT(0);
             }
             _ => {}

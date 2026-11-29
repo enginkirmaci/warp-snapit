@@ -34,6 +34,9 @@ pub const WM_APP_DRAG_END: u32 = WM_APP + 2;
 pub const WM_APP_MOUSE_MOVE: u32 = WM_APP + 3;
 pub const WM_APP_CANCEL: u32 = WM_APP + 4;
 pub const WM_APP_SHUTDOWN: u32 = WM_APP + 5;
+/// A display/scale change: the overlay window proc has no engine pointer, so
+/// it posts this and the engine window proc owns the rebuild.
+pub const WM_APP_DISPLAY_CHANGED: u32 = WM_APP + 6;
 
 static RUNTIME: OnceLock<Arc<Runtime>> = OnceLock::new();
 

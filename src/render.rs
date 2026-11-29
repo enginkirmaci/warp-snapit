@@ -254,7 +254,9 @@ pub fn render(
 
     // Merged zones. In the .NET visual tree every mini overlay lives in
     // `MainOverlay`, above every full overlay in `MainFullOverlay`, so draw
-    // the hovered full area first and all mini previews afterwards.
+    // the hovered full area first and all mini previews afterwards — the
+    // hovered zone's own mini included: it is the handle that armed the merged
+    // zone, and hiding it under the cursor was a bug, not a hover state.
     if let Some(ZoneRef::Overlay(index)) = hover
         && let Some(zone) = zones.overlays.get(index)
     {
@@ -268,10 +270,7 @@ pub fn render(
         );
     }
 
-    for (index, zone) in zones.overlays.iter().enumerate() {
-        if hover == Some(ZoneRef::Overlay(index)) {
-            continue;
-        }
+    for zone in &zones.overlays {
         draw_zone(
             &mut pixmap,
             zone.mini,
@@ -362,6 +361,35 @@ mod tests {
         assert!(
             inside_mini[2] > 0,
             "the mini preview must remain above the hovered full overlay"
+        );
+    }
+
+    #[test]
+    fn the_hovered_merged_zone_keeps_its_own_mini_preview() {
+        // The mini is the handle that arms the merged zone. Hovering the zone
+        // must not erase the very control under the cursor.
+        let zones = MonitorZones {
+            areas: vec![Rect::new(0, 0, 100, 100)],
+            overlays: vec![crate::zones::OverlayZone {
+                full: Rect::new(0, 0, 100, 100),
+                mini: Rect::new(10, 10, 20, 20),
+            }],
+            ..MonitorZones::default()
+        };
+
+        let pixmap = render(100, 100, &theme(), &zones, Some(ZoneRef::Overlay(0))).expect("pixmap");
+        // inside the mini's 10..20 square, clear of its 1 px border and of the
+        // resize arrow drawn through its centre
+        let own_mini = pixel(&pixmap, 12, 12);
+        let hovered_only = pixel(&pixmap, 60, 60);
+        assert!(
+            own_mini[2] > hovered_only[2] + 50,
+            "the hovered zone's own mini must draw over its highlight fill: \
+             mini {own_mini:?} vs fill {hovered_only:?}"
+        );
+        assert!(
+            own_mini[2] > own_mini[0],
+            "the mini preview keeps the overlay colour, not the highlight"
         );
     }
 

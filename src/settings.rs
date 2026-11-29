@@ -25,9 +25,9 @@ use crate::log;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MouseButton {
-    #[default]
     Left,
     Right,
+    #[default]
     Middle,
     XButton1,
     XButton2,
@@ -334,18 +334,21 @@ pub struct Theme {
 impl Default for Theme {
     fn default() -> Self {
         Self {
-            // SnapAreaTheme's constructor defaults.
+            // The shipped seed's values, not `SnapAreaTheme`'s constructor:
+            // `Settings::default()` only reaches a run with no seed folder
+            // (a plain `target\release` build, say), and the two must describe
+            // the same snapping. `parses_shipped_settings` pins the pair.
             highlight_color: Color::new(200, 0, 0, 0),
-            overlay_color: Color::new(150, 0, 0, 255),
+            overlay_color: Color::new(50, 255, 255, 255),
             border_color: Color::new(200, 150, 150, 150),
             border_thickness: 1.0,
-            opacity: 0.2,
+            opacity: 0.6,
         }
     }
 }
 
 /// `settings.json`.
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 #[serde(default, rename_all = "snake_case", deny_unknown_fields)]
 pub struct Settings {
     pub enable_mouse: bool,
@@ -368,8 +371,9 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             enable_mouse: true,
-            drag_by_title: true,
-            mouse_button: MouseButton::Left,
+            // The shipped seed's values; see `Theme::default`.
+            drag_by_title: false,
+            mouse_button: MouseButton::Middle,
             mouse_drag_delay: 20,
             enable_hold_key: false,
             hold_key: HoldKey::Control,
@@ -754,6 +758,17 @@ fn copy_missing(source: &Path, destination: &Path) {
 pub fn seed_from_install_defaults() {
     let source = install_defaults_dir();
     if !source.is_dir() {
+        // The built-in defaults now equal the seed's settings, but the folder
+        // also carries the layouts and the exclusion list: without it a run
+        // silently has no layout and snaps to the full screen. Say so once, in
+        // the log the app's docs call the field diagnostic.
+        static ABSENT: std::sync::Once = std::sync::Once::new();
+        ABSENT.call_once(|| {
+            log::line(&format!(
+                "no shipped settings seed at {}; using the built-in defaults with no layouts",
+                source.display()
+            ));
+        });
         return;
     }
 
@@ -927,8 +942,22 @@ pub fn write_atomically(path: &Path, contents: &str) -> std::io::Result<()> {
 /// Reads `settings.json`; an old `Settings.json` is imported once, then
 /// retired. A missing file gets the defaults written.
 pub fn load_settings() -> Settings {
-    let path = settings_file();
-    let legacy = legacy_settings_file();
+    load_settings_into(&mut Vec::new())
+}
+
+/// The body of [`load_settings`], collecting a fallback-to-defaults note.
+///
+/// The note is one named line — the file and the parse error — because the
+/// whole file is replaced in the engine with the defaults when it fails: an
+/// owner who cannot see why every setting "reset" needs the exact file and the
+/// exact key serde refused.
+fn load_settings_into(problems: &mut Vec<String>) -> Settings {
+    load_settings_paths(settings_file(), legacy_settings_file(), problems)
+}
+
+/// [`load_settings_into`] with the paths passed in, so a probe can drive the
+/// failure path without touching the real `%USERPROFILE%\.warp\snapit`.
+fn load_settings_paths(path: PathBuf, legacy: PathBuf, problems: &mut Vec<String>) -> Settings {
     let store = settings_store(path.clone());
 
     if !path.exists() {
@@ -939,10 +968,11 @@ pub fn load_settings() -> Settings {
                 retire_legacy(&legacy, &path);
                 return settings;
             }
-            log::line(&format!(
-                "could not import {}; keeping it for a manual pass",
-                legacy.display()
-            ));
+            fall_back(
+                problems,
+                &legacy,
+                "the old settings file could not be imported; the built-in defaults apply",
+            );
             return Settings::default();
         }
         let settings = Settings::default();
@@ -959,10 +989,11 @@ pub fn load_settings() -> Settings {
                 path.clone()
             };
             let Some(settings) = import_settings(&source) else {
-                log::line(&format!(
-                    "could not import {}; keeping it for a manual pass",
-                    source.display()
-                ));
+                fall_back(
+                    problems,
+                    &source,
+                    "the settings file could not be imported; the built-in defaults apply",
+                );
                 return Settings::default();
             };
             if store.save(&settings).is_ok() {
@@ -971,10 +1002,23 @@ pub fn load_settings() -> Settings {
             settings
         }
         Err(err) => {
-            log::line(&format!("could not read {}: {err}", path.display()));
+            fall_back(
+                problems,
+                &path,
+                &format!(
+                    "the settings file could not be read ({err}); the built-in defaults apply"
+                ),
+            );
             Settings::default()
         }
     }
+}
+
+/// Logs one named line and remembers it for `--dump-zones`.
+fn fall_back(problems: &mut Vec<String>, path: &Path, what: &str) {
+    let message = format!("{what}: {}", path.display());
+    log::line(&message);
+    problems.push(message);
 }
 
 pub fn load_excluded_applications() -> Vec<ExcludedApplication> {
@@ -1079,16 +1123,23 @@ pub struct Config {
     pub settings: Settings,
     pub excluded_applications: Vec<ExcludedApplication>,
     pub layouts: Vec<Layout>,
+    /// Settings files that exist but could not be read or parsed, so a run fell
+    /// back to [`Settings::default`]. This app has no window, tray or toast,
+    /// and Warp Station starts it with `CREATE_NO_WINDOW`, so the log line is
+    /// otherwise the whole report: `--dump-zones` prints these too.
+    pub problems: Vec<String>,
 }
 
 impl Config {
     pub fn load() -> Self {
+        let mut problems = Vec::new();
         adopt_legacy_snapit();
         seed_from_install_defaults();
         Self {
-            settings: load_settings(),
+            settings: load_settings_into(&mut problems),
             excluded_applications: load_excluded_applications(),
             layouts: load_layouts(),
+            problems,
         }
     }
 
@@ -1182,6 +1233,22 @@ mod tests {
         assert_eq!(
             settings.theme.overlay_color,
             Color::new(0x32, 0xFF, 0xFF, 0xFF)
+        );
+    }
+
+    /// The seed is shipped next to the exe, so a `target\release` run that
+    /// cannot find it falls back to [`Settings::default`]. The two are the same
+    /// configuration and must stay that way: a default that snaps on "drag
+    /// anywhere in the window" with a near-invisible overlay is not a harmless
+    /// fallback, it is a different app.
+    #[test]
+    fn the_built_in_defaults_equal_the_shipped_seed() {
+        let text = include_str!("../packaging/windows/settings/snapit/settings.json");
+        let seed: Settings = parse_native(text).expect("settings parse");
+        assert_eq!(
+            Settings::default(),
+            seed,
+            "Settings::default() drifted from packaging/windows/settings/snapit/settings.json"
         );
     }
 
@@ -1462,6 +1529,38 @@ mod tests {
             .expect_err("a mistyped key is reported, not ignored");
         assert!(matches!(err, config::Error::Json(_)), "{err}");
         assert!(err.to_string().contains("unknown field"), "{err}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A strict parse failure falls back to the whole default set, and this app
+    /// has no window or toast to say so: the collected note is the only report,
+    /// and `--dump-zones` prints it.
+    #[test]
+    fn a_broken_settings_file_reports_the_file_and_the_parse_error() {
+        let dir = std::env::temp_dir().join(format!("snapit-broken-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+        fs::write(&path, r#"{"schema_version": 1, "enabel_mouse": false}"#).unwrap();
+
+        let mut problems = Vec::new();
+        let settings = load_settings_paths(path.clone(), dir.join("Settings.json"), &mut problems);
+
+        assert_eq!(
+            settings,
+            Settings::default(),
+            "a failed load falls back to the built-in defaults"
+        );
+        assert_eq!(problems.len(), 1, "exactly one report: {problems:?}");
+        let report = &problems[0];
+        assert!(
+            report.contains(&path.display().to_string()),
+            "the report names the file: {report}"
+        );
+        assert!(
+            report.contains("unknown field") && report.contains("enabel_mouse"),
+            "the report carries serde's error: {report}"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
