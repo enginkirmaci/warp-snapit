@@ -53,8 +53,8 @@ The `snapit.executable` setting in Warp Station names the exe.
 
 ## Shared configuration
 
-warp-snapit and [Warp Station](https://github.com/enginkirmaci/warp-station)
-read the same versioned snake_case files:
+warp-snapit writes these versioned snake_case files, and Warp Station reads the
+layouts from the same folder for its SnapIt page preview:
 
 ```
 %USERPROFILE%\.warp\snapit\settings.json
@@ -62,12 +62,17 @@ read the same versioned snake_case files:
 %USERPROFILE%\.warp\snapit\layouts\*.json
 ```
 
-The old .NET-shaped `Settings.json`, `ExcludedApplicationSettings.json` and
-PascalCase layouts are imported once, rewritten native, then retired. Missing
-user files are seeded from `<exe dir>\settings\snapit`, and the `release`
-workflow stages that default seed next to the exe.
+Only `layouts/*.json` is shared with Warp Station; the two settings files are
+this app's own. The old .NET-shaped `Settings.json`,
+`ExcludedApplicationSettings.json` and PascalCase layouts are imported once,
+rewritten native, then retired. Missing user files are seeded from
+`<exe dir>\settings\snapit`, and the `release` workflow stages that default seed
+next to the exe.
 
-`snapit.log` in the settings folder records startup, hook and overlay failures.
+`snapit.log` in the settings folder (not the family's shared `~/.warp/logs/`,
+because this app links none of the `warpui-kit-*` crates) records startup, hook
+and overlay failures. It is capped: at 4 MB it rotates to `snapit.log.1`,
+replacing the previous one.
 
 ## Siblings
 

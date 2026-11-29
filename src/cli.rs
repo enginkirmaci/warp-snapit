@@ -27,12 +27,12 @@ USAGE:
 
 OPTIONS:
     --parent <PID>   Exit when the given process exits (used by Warp Station)
-    --dump-zones     Print monitors and snap zones, then exit
+    --dump-zones     Print monitors and snap zones, then exit; read-only
     -h, --help       Show this help
     -V, --version    Show the version
 
-Settings and layouts live in %USERPROFILE%\\.warp\\snapit, where Warp Station
-reads them too.";
+Settings and layouts live in %USERPROFILE%\\.warp\\snapit; Warp Station reads
+the layouts folder for its SnapIt page preview.";
 
 pub fn parse<I>(args: I) -> Result<Action, String>
 where

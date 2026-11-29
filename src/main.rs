@@ -21,8 +21,11 @@ fn main() -> ExitCode {
         Action::Version => {
             // The same version line the About screen shows: one format for a
             // support report, whatever the user pasted.
+            // The product name, not the binary stem: the family's About list
+            // parses this line and prints it back as the support line, and
+            // every other member answers with its displayed name.
             println!(
-                "warp-snapit {} ({}) · {}",
+                "SnapIt {} ({}) · {}",
                 env!("CARGO_PKG_VERSION"),
                 env!("WARP_SUITE_COMMIT"),
                 env!("WARP_SUITE_CHANNEL")

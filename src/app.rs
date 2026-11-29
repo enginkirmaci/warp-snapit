@@ -78,22 +78,34 @@ impl Drop for InstanceGuard {
 pub fn run(cli: Cli) -> Result<()> {
     enable_dpi_awareness();
 
-    // A failed settings read is reported by `settings::load_settings` itself
-    // (one named line each) and by `dump_zones` below. No `MessageBoxW` here:
-    // it is safe before the message loop, but Warp Station starts this process
-    // with `CREATE_NO_WINDOW` at login, so the box would block snapping behind
-    // a dialog nobody asked for on every boot. See `dump_zones`.
-    let config = Config::load();
+    // The guard is taken before anything reads or writes the shared tree, so
+    // two launchers racing on a first start cannot both adopt, seed and import
+    // the same files. `CreateMutexW` only opens a handle (it does not block),
+    // so acquiring it early costs nothing.
+    let instance = InstanceGuard::acquire()?;
 
     if cli.dump_zones {
+        // Read-only on purpose: `Config::load` adopts the pre-suite folder,
+        // seeds missing files and rewrites / retires the old ones, so a
+        // diagnostic run would change the state it is meant to describe. A
+        // running engine is fine: the guard above reports `None` and the dump
+        // still prints, which is when the layout question usually comes up.
+        let config = Config::load_read_only();
         dump_zones(&config);
         return Ok(());
     }
 
-    let Some(_instance) = InstanceGuard::acquire()? else {
+    // A failed settings read is reported by `settings::load_settings` itself
+    // (one named line each) and by the `--dump-zones` output above. No
+    // `MessageBoxW` here: it is safe before the message loop, but Warp Station
+    // starts this process with `CREATE_NO_WINDOW` at login, so the box would
+    // block snapping behind a dialog nobody asked for on every boot.
+    let Some(_instance) = instance else {
         log::line("another snapit instance is already running");
         return Ok(());
     };
+
+    let config = Config::load();
 
     let runtime = Runtime::new(config.settings.clone());
 
@@ -129,9 +141,12 @@ pub fn run(cli: Cli) -> Result<()> {
     // Watch the parent only once the window can process WM_APP_SHUTDOWN, so a
     // parent that exits during startup cannot leave an orphaned companion.
     if let Some(pid) = cli.parent
-        && !parent_watch::watch(pid, engine_window)
+        && let Err(reason) = parent_watch::watch(pid, engine_window)
     {
-        log::line(&format!("parent process {pid} not found; exiting"));
+        // Name the real failure: "not found" is only one of the three ways the
+        // watcher declines, and reporting an access-denied handle as a missing
+        // process sends the owner looking for the wrong problem.
+        log::line(&format!("cannot watch parent process {pid}: {reason}"));
         // SAFETY: the window exists and is not pumped yet; clearing the engine
         // pointer before the box is dropped below keeps any message from
         // reaching freed memory.

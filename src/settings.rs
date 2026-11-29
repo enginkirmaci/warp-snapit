@@ -927,22 +927,42 @@ pub fn write_atomically(path: &Path, contents: &str) -> std::io::Result<()> {
         .unwrap_or(0);
     let tmp = path.with_file_name(format!("{file_name}.{nanos:x}-{}.tmp", std::process::id()));
     fs::write(&tmp, contents)?;
-    if let Err(err) = fs::rename(&tmp, path) {
-        // a destination held open without FILE_SHARE_DELETE (an editor) —
-        // drop it and retry once, keeping the temp file (the only surviving
-        // copy) if even that fails
-        if fs::remove_file(path).is_ok() && fs::rename(&tmp, path).is_ok() {
-            return Ok(());
-        }
-        return Err(err);
+    // On failure the temp file stays: it is a complete copy, and the
+    // destination is untouched. Do not delete the destination to force the
+    // rename through — a retry that failed after the delete would leave no
+    // settings file at all.
+    replace_file(&tmp, path)
+}
+
+/// Moves `tmp` over `path`, replacing an existing destination in one call.
+///
+/// Windows gets `MoveFileExW(MOVEFILE_REPLACE_EXISTING)`: unlike deleting the
+/// destination first, the old file is swapped out atomically and is never
+/// absent, even when the call fails. Other platforms keep `fs::rename`, which
+/// already replaces the destination.
+fn replace_file(tmp: &Path, path: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        use windows::Win32::Storage::FileSystem::{MOVEFILE_REPLACE_EXISTING, MoveFileExW};
+        use windows::core::HSTRING;
+
+        let from = HSTRING::from(tmp);
+        let to = HSTRING::from(path);
+        // SAFETY: both strings are live, NUL-terminated and only read for the
+        // duration of the call.
+        unsafe { MoveFileExW(&from, &to, MOVEFILE_REPLACE_EXISTING) }
+            .map_err(|err| std::io::Error::other(format!("replace {}: {err}", path.display())))
     }
-    Ok(())
+    #[cfg(not(windows))]
+    {
+        fs::rename(tmp, path)
+    }
 }
 
 /// Reads `settings.json`; an old `Settings.json` is imported once, then
 /// retired. A missing file gets the defaults written.
 pub fn load_settings() -> Settings {
-    load_settings_into(&mut Vec::new())
+    load_settings_into(&mut Vec::new(), false)
 }
 
 /// The body of [`load_settings`], collecting a fallback-to-defaults note.
@@ -951,22 +971,34 @@ pub fn load_settings() -> Settings {
 /// whole file is replaced in the engine with the defaults when it fails: an
 /// owner who cannot see why every setting "reset" needs the exact file and the
 /// exact key serde refused.
-fn load_settings_into(problems: &mut Vec<String>) -> Settings {
-    load_settings_paths(settings_file(), legacy_settings_file(), problems)
+fn load_settings_into(problems: &mut Vec<String>, read_only: bool) -> Settings {
+    load_settings_paths(settings_file(), legacy_settings_file(), problems, read_only)
 }
 
 /// [`load_settings_into`] with the paths passed in, so a probe can drive the
 /// failure path without touching the real `%USERPROFILE%\.warp\snapit`.
-fn load_settings_paths(path: PathBuf, legacy: PathBuf, problems: &mut Vec<String>) -> Settings {
+///
+/// `read_only` skips every write this function would otherwise make (the
+/// first-run seed, the one-time import rewrite, retiring the legacy file): the
+/// `--dump-zones` diagnostic must not change the state it describes.
+fn load_settings_paths(
+    path: PathBuf,
+    legacy: PathBuf,
+    problems: &mut Vec<String>,
+    read_only: bool,
+) -> Settings {
     let store = settings_store(path.clone());
 
     if !path.exists() {
         if legacy.exists() {
-            if let Some(settings) = import_settings(&legacy)
-                && store.save(&settings).is_ok()
-            {
-                retire_legacy(&legacy, &path);
-                return settings;
+            if let Some(settings) = import_settings(&legacy) {
+                if read_only {
+                    return settings;
+                }
+                if store.save(&settings).is_ok() {
+                    retire_legacy(&legacy, &path);
+                    return settings;
+                }
             }
             fall_back(
                 problems,
@@ -976,7 +1008,9 @@ fn load_settings_paths(path: PathBuf, legacy: PathBuf, problems: &mut Vec<String
             return Settings::default();
         }
         let settings = Settings::default();
-        let _ = store.save(&settings);
+        if !read_only {
+            let _ = store.save(&settings);
+        }
         return settings;
     }
 
@@ -996,6 +1030,9 @@ fn load_settings_paths(path: PathBuf, legacy: PathBuf, problems: &mut Vec<String
                 );
                 return Settings::default();
             };
+            if read_only {
+                return settings;
+            }
             if store.save(&settings).is_ok() {
                 retire_legacy(&legacy, &path);
             }
@@ -1022,6 +1059,12 @@ fn fall_back(problems: &mut Vec<String>, path: &Path, what: &str) {
 }
 
 pub fn load_excluded_applications() -> Vec<ExcludedApplication> {
+    load_excluded_applications_into(false)
+}
+
+/// The body of [`load_excluded_applications`]; `read_only` skips the seed, the
+/// import rewrite and the legacy retire, for `--dump-zones`.
+fn load_excluded_applications_into(read_only: bool) -> Vec<ExcludedApplication> {
     let path = excluded_applications_file();
     let legacy = legacy_excluded_applications_file();
     let store = excluded_store(path.clone());
@@ -1029,6 +1072,9 @@ pub fn load_excluded_applications() -> Vec<ExcludedApplication> {
     if !path.exists() {
         if legacy.exists() {
             match import_excluded(&legacy) {
+                Some(settings) if read_only => {
+                    return with_program_manager(settings.applications);
+                }
                 Some(settings) if store.save(&settings).is_ok() => {
                     retire_legacy(&legacy, &path);
                 }
@@ -1037,7 +1083,7 @@ pub fn load_excluded_applications() -> Vec<ExcludedApplication> {
                     legacy.display()
                 )),
             }
-        } else {
+        } else if !read_only {
             let _ = store.save(&ExcludedApplicationSettings::default());
         }
     } else {
@@ -1050,6 +1096,9 @@ pub fn load_excluded_applications() -> Vec<ExcludedApplication> {
                     path.clone()
                 };
                 match import_excluded(&source) {
+                    Some(settings) if read_only => {
+                        return with_program_manager(settings.applications);
+                    }
                     Some(settings) => {
                         if store.save(&settings).is_ok() {
                             retire_legacy(&legacy, &path);
@@ -1065,12 +1114,15 @@ pub fn load_excluded_applications() -> Vec<ExcludedApplication> {
         }
     }
 
-    let mut applications = store
+    let applications = store
         .load()
         .map(|settings| settings.applications)
         .unwrap_or_default();
+    with_program_manager(applications)
+}
 
-    // Match the .NET SettingService: always exclude the desktop shell.
+/// Match the .NET SettingService: always exclude the desktop shell.
+fn with_program_manager(mut applications: Vec<ExcludedApplication>) -> Vec<ExcludedApplication> {
     if !applications
         .iter()
         .any(|app| app.keyword.eq_ignore_ascii_case("Program Manager"))
@@ -1088,6 +1140,12 @@ pub fn load_excluded_applications() -> Vec<ExcludedApplication> {
 /// Loads every parseable `layouts/*.json`, sorted by name. An old
 /// PascalCase layout is imported in place and rewritten versioned.
 pub fn load_layouts() -> Vec<Layout> {
+    load_layouts_into(false)
+}
+
+/// The body of [`load_layouts`]; `read_only` skips rewriting an imported
+/// layout, for `--dump-zones`.
+fn load_layouts_into(read_only: bool) -> Vec<Layout> {
     let folder = layouts_dir();
     let mut layouts = Vec::new();
 
@@ -1105,7 +1163,9 @@ pub fn load_layouts() -> Vec<Layout> {
                         log::line(&format!("could not import {}", path.display()));
                         continue;
                     };
-                    let _ = store.save(&layout);
+                    if !read_only {
+                        let _ = store.save(&layout);
+                    }
                     layouts.push(layout);
                 }
                 Err(err) => log::line(&format!("could not read {}: {err}", path.display())),
@@ -1131,14 +1191,29 @@ pub struct Config {
 }
 
 impl Config {
+    /// Loads every settings file for a run: the pre-suite folder is adopted
+    /// and missing files are seeded, so the engine has a complete set.
     pub fn load() -> Self {
+        Self::collect(false)
+    }
+
+    /// The `--dump-zones` half of [`Config::load`]: it reads exactly the files
+    /// a run would read, but never adopts, seeds, imports or retires anything,
+    /// so the diagnostic leaves the tree it describes unchanged.
+    pub fn load_read_only() -> Self {
+        Self::collect(true)
+    }
+
+    fn collect(read_only: bool) -> Self {
         let mut problems = Vec::new();
-        adopt_legacy_snapit();
-        seed_from_install_defaults();
+        if !read_only {
+            adopt_legacy_snapit();
+            seed_from_install_defaults();
+        }
         Self {
-            settings: load_settings_into(&mut problems),
-            excluded_applications: load_excluded_applications(),
-            layouts: load_layouts(),
+            settings: load_settings_into(&mut problems, read_only),
+            excluded_applications: load_excluded_applications_into(read_only),
+            layouts: load_layouts_into(read_only),
             problems,
         }
     }
@@ -1161,6 +1236,12 @@ pub fn layout_for<'a>(
     layouts: &'a [Layout],
     keys: &[String],
 ) -> Option<&'a Layout> {
+    // A key with a mapping that points at a deleted GUID is "no layout" for
+    // that key, but it must not decide for the monitor: the same screen also
+    // carries a second key (`\\.\DISPLAY1` and the interface path), and a live
+    // mapping on it wins. Only when no key resolves to a layout does a stale
+    // mapping mean "no layout" instead of "first layout".
+    let mut stale = false;
     for key in keys {
         let Some(guid) = settings
             .screens_layouts
@@ -1176,11 +1257,18 @@ pub fn layout_for<'a>(
         if guid.is_empty() {
             return layouts.first();
         }
-        return layouts
+        if let Some(layout) = layouts
             .iter()
-            .find(|layout| layout.guid.eq_ignore_ascii_case(guid));
+            .find(|layout| layout.guid.eq_ignore_ascii_case(guid))
+        {
+            return Some(layout);
+        }
+        stale = true;
     }
 
+    if stale {
+        return None;
+    }
     layouts.first()
 }
 
@@ -1381,6 +1469,36 @@ mod tests {
         );
     }
 
+    /// The same monitor is looked up by `\\.\DISPLAY1` and by its interface
+    /// path. A mapping on the first that names a deleted layout GUID must not
+    /// stop the second, valid mapping from resolving.
+    #[test]
+    fn a_stale_first_key_does_not_shadow_a_valid_second() {
+        let layouts = vec![layout("aaa", "First"), layout("bbb", "Second")];
+        let mut settings = Settings::default();
+        settings
+            .screens_layouts
+            .insert("\\\\.\\DISPLAY1".into(), "deleted-guid".into());
+        settings
+            .screens_layouts
+            .insert("\\\\?\\DISPLAY#DEL123#1".into(), "bbb".into());
+
+        let keys = vec![
+            "\\\\.\\DISPLAY1".to_string(),
+            "\\\\?\\DISPLAY#DEL123#1".to_string(),
+        ];
+        assert_eq!(
+            layout_for(&settings, &layouts, &keys).map(|layout| layout.name.as_str()),
+            Some("Second"),
+            "the live mapping on the second key wins"
+        );
+
+        // With no live mapping on any key, the stale one still means "no
+        // layout" rather than falling back to the first.
+        let only_stale = vec!["\\\\.\\DISPLAY1".to_string()];
+        assert!(layout_for(&settings, &layouts, &only_stale).is_none());
+    }
+
     #[test]
     fn deactivated_screens_match_case_insensitively() {
         let mut settings = Settings::default();
@@ -1544,7 +1662,12 @@ mod tests {
         fs::write(&path, r#"{"schema_version": 1, "enabel_mouse": false}"#).unwrap();
 
         let mut problems = Vec::new();
-        let settings = load_settings_paths(path.clone(), dir.join("Settings.json"), &mut problems);
+        let settings = load_settings_paths(
+            path.clone(),
+            dir.join("Settings.json"),
+            &mut problems,
+            false,
+        );
 
         assert_eq!(
             settings,
@@ -1561,6 +1684,37 @@ mod tests {
             report.contains("unknown field") && report.contains("enabel_mouse"),
             "the report carries serde's error: {report}"
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The `--dump-zones` load is the read-only one: a missing settings file
+    /// stays missing instead of being seeded, and the diagnostic still reports
+    /// what a run would have done.
+    #[test]
+    fn a_read_only_load_writes_nothing() {
+        let dir = std::env::temp_dir().join(format!("snapit-read-only-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+        let legacy = dir.join("Settings.json");
+
+        let mut problems = Vec::new();
+        let settings = load_settings_paths(path.clone(), legacy.clone(), &mut problems, true);
+        assert_eq!(settings, Settings::default());
+        assert!(
+            !path.exists(),
+            "the dump must not seed a settings file it only read"
+        );
+        assert!(problems.is_empty(), "{problems:?}");
+
+        // The old file is imported for the dump but neither rewritten nor
+        // retired.
+        fs::write(&legacy, r#"{"EnableMouse": false}"#).unwrap();
+        let settings = load_settings_paths(path.clone(), legacy.clone(), &mut problems, true);
+        assert!(!settings.enable_mouse, "the dump sees the imported value");
+        assert!(!path.exists(), "the import is not written back");
+        assert!(legacy.exists(), "the old file is not retired");
+
         let _ = fs::remove_dir_all(&dir);
     }
 

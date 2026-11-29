@@ -1,5 +1,10 @@
 //! `-V` answers with the same version line the About screen shows, so a support
 //! report and the About card never disagree.
+//!
+//! The name is the product's, not the binary stem: the family's About list
+//! parses this line and prints it back to the user as the support line, and
+//! every other member answers with the name it is shown under (`Warp Station`,
+//! not `warp-station`).
 
 #[test]
 fn the_version_line_carries_the_commit() {
@@ -14,7 +19,7 @@ fn the_version_line_carries_the_commit() {
     assert_eq!(
         line,
         format!(
-            "warp-snapit {} ({}) · {}",
+            "SnapIt {} ({}) · {}",
             env!("CARGO_PKG_VERSION"),
             env!("WARP_SUITE_COMMIT"),
             env!("WARP_SUITE_CHANNEL")

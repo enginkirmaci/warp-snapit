@@ -13,9 +13,10 @@ It is **Windows-only**: the package, the binary and the directory are all
 The platform-neutral modules compile and test on Linux. The engine is gated:
 
 ```text
-cli, geometry, log, render, settings, zones     # every platform, unit-tested
+cli, config, geometry, log, render,
+settings, zones                                 # every platform, unit-tested
 app, cornering, engine, hooks, overlay,
-parent_watch, win32                              # #[cfg(windows)]
+parent_watch, win32                             # #[cfg(windows)]
 ```
 
 `src/lib.rs` is the module list; `src/main.rs` parses the CLI and dispatches to
@@ -43,6 +44,10 @@ Reads the versioned snake_case files; Warp Station reads the same layouts:
 %USERPROFILE%\.warp\snapit\excluded_applications.json
 %USERPROFILE%\.warp\snapit\layouts\*.json
 ```
+
+Warp Station reads `layouts/*.json` only, for its SnapIt page preview; it does
+not read `settings.json` or `excluded_applications.json`, which belong to this
+app alone.
 
 The old .NET-shaped `Settings.json`, `ExcludedApplicationSettings.json` and
 PascalCase layouts are importer input only: they are read once, rewritten
@@ -78,7 +83,13 @@ change: update Warp Station in the same commit. The schema contract is
   `SnapManager.MoveWindow`.
 - A drag, a hover change and a drop each write one line to
   `~/.warp/snapit/snapit.log`; that file is the field diagnostic for "the
-  window did not move" reports.
+  window did not move" reports. This is the family's one logging exception:
+  the other apps log under `~/.warp/logs/` through
+  `warpui_kit_platform::logging`, while this app deliberately links no
+  `warpui-kit-*` crate, so it keeps one plain capped file beside its settings
+  instead of pulling the tracing stack in for a handful of lines. At 4 MB the
+  file is renamed to `snapit.log.1` (replacing the previous one), so a long
+  session cannot grow it without bound.
 - The process holds the mutex `Local\DevTools.SnapIt.Rust`.
 - DPI awareness is per-monitor v2; the startup path also handles
   `SetConsoleCtrlHandler` and the parent watcher.
@@ -86,9 +97,13 @@ change: update Warp Station in the same commit. The schema contract is
 ## Tests and builds
 
 ```sh
-cargo test -p warp-snapit     # Linux: cli, geometry, render, settings, zones
+cargo test -p warp-snapit     # Linux: cli, config, geometry, render, settings, zones
 cargo build -p warp-snapit    # only on Windows
 ```
+
+Captures and review reports are working files, not repository content: the
+empty, never-tracked `reports/` directory was removed, and a report that is
+still useful belongs in `plans/` or `docs/agents/` rather than a new one.
 
 ### Build output
 
@@ -119,8 +134,9 @@ breakpoints resolve to `kits/`, not to a `~/.cargo/git/checkouts` copy.
 `Cargo.toml` and `Cargo.lock` keep the pinned tag, so CI's `--locked` build is
 unaffected; delete the file to build against the tag again.
 
-The unit tests live beside the neutral modules (`cli`, `geometry`, `render`,
-`settings`, `zones`). There are no Linux tests for the Win32 engine.
+The unit tests live beside the neutral modules (`cli`, `config`, `geometry`,
+`log`, `render`, `settings`, `zones`). There are no Linux tests for the Win32
+engine.
 
 Windows:
 
