@@ -1340,6 +1340,31 @@ mod tests {
         );
     }
 
+    /// The native name and the .NET name differ only by case, so on Windows
+    /// they are one file: `settings_file()` and `legacy_settings_file()` can
+    /// never be treated as two, and every fixture must use distinct names to
+    /// model a collision. `same_file` is the guard that makes the import path
+    /// safe — it refuses to retire the file it just read.
+    #[cfg(windows)]
+    #[test]
+    fn a_case_only_difference_names_one_file() {
+        let dir = std::env::temp_dir().join(format!("snapit-case-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let dotnet = dir.join("Settings.json");
+        fs::write(&dotnet, "{}").unwrap();
+
+        assert!(
+            dir.join("settings.json").exists(),
+            "writing the .NET name created the native one"
+        );
+        assert!(
+            same_file(&dotnet, &dir.join("settings.json")),
+            "the guard the import path relies on must see one file here"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn parses_shipped_layout() {
         let text =
@@ -1696,7 +1721,11 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("settings.json");
-        let legacy = dir.join("Settings.json");
+        // Not `Settings.json`: the two names are one file on a case-insensitive
+        // filesystem, so the fixture could not tell "imported" from "written".
+        // The real pair collides there on purpose, and `same_file` is what
+        // keeps the import from retiring the file it just read.
+        let legacy = dir.join("LegacySettings.json");
 
         let mut problems = Vec::new();
         let settings = load_settings_paths(path.clone(), legacy.clone(), &mut problems, true);
@@ -1780,22 +1809,30 @@ mod tests {
         let target = dir.join(".warp").join("snapit");
         fs::create_dir_all(&legacy).unwrap();
         fs::create_dir_all(&target).unwrap();
-        fs::write(legacy.join("Settings.json"), "old").unwrap();
-        fs::write(legacy.join("settings.json"), "old").unwrap();
-        fs::write(target.join("settings.json"), "new").unwrap();
+        // Distinct names on purpose: a pair that differs only by case is one
+        // file on Windows and on macOS, so it cannot show a file collision and
+        // a kept file at once. The pre-suite-only file moves, the colliding
+        // one is dropped in favour of the suite layout, the folder is kept.
+        fs::write(legacy.join("pre-suite-only.json"), "old").unwrap();
+        fs::write(legacy.join("shared.json"), "old").unwrap();
+        fs::write(target.join("shared.json"), "new").unwrap();
         fs::create_dir_all(legacy.join("layouts")).unwrap();
         fs::create_dir_all(target.join("layouts")).unwrap();
 
         adopt_legacy_dir(&legacy, &target);
 
         assert_eq!(
-            fs::read_to_string(target.join("Settings.json")).unwrap(),
+            fs::read_to_string(target.join("pre-suite-only.json")).unwrap(),
             "old"
         );
         assert_eq!(
-            fs::read_to_string(target.join("settings.json")).unwrap(),
+            fs::read_to_string(target.join("shared.json")).unwrap(),
             "new",
             "the suite layout wins"
+        );
+        assert!(
+            !legacy.join("shared.json").exists(),
+            "the superseded copy is gone"
         );
         assert!(
             legacy.join("layouts").is_dir(),
