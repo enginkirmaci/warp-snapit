@@ -248,7 +248,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "warp-snapit"
-version = "0.1.15"
+version = "0.1.16"
 dependencies = [
  "anyhow",
  "serde",
@@ -260,8 +260,8 @@ dependencies = [
 
 [[package]]
 name = "warpui-kit-build"
-version = "0.2.49"
-source = "git+https://github.com/enginkirmaci/warp-suite?tag=kits-v0.2.49#e9b73c96d435e06d44a9bf639363a55e0ce33d7a"
+version = "0.2.173"
+source = "git+https://github.com/enginkirmaci/warp-suite?tag=kits-v0.2.173#28ab143a9b43e3a52161086eb9edbb356094982c"
 dependencies = [
  "winresource",
 ]
