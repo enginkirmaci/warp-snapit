@@ -96,43 +96,15 @@ change: update Warp Station in the same commit. The schema contract is
 
 ## Tests and builds
 
-```sh
-cargo test -p warp-snapit     # Linux: cli, config, geometry, render, settings, zones
-cargo build -p warp-snapit    # only on Windows
-```
+`cargo test -p warp-snapit` runs the neutral modules on any platform; the
+app builds only on Windows.
 
 Captures and review reports are working files, not repository content: the
 empty, never-tracked `reports/` directory was removed, and a report that is
 still useful belongs in `plans/` or `docs/agents/` rather than a new one.
 
-### Build output
-
-`target/` is a **symlink** to the suite's shared build cache
-(`~/.cache/warp-suite/target`), so a standalone `cargo build` here and a build
-through `warp-suite/apps/<app>` reuse one dependency tree instead of compiling
-the gpui graph twice. Two consequences:
-
-- `[profile.dev] debug = "line-tables-only"` in this app's `Cargo.toml` must
-  stay identical to warp-suite's root `[profile.dev]`. Cargo keys a crate's
-  fingerprint on the resolved profile, so a different setting makes every
-  shared dependency compile a second time. Set `debug = 2` temporarily only
-  when a session needs gdb/lldb variable inspection.
-- `cargo clean` here removes the **symlink**, not the cache: the next build
-  then creates a real `target/` on the slow disk. Re-link with
-  `ln -s ~/.cache/warp-suite/target target` (or run
-  `warp-suite/scripts/dev/link-apps.sh`, which manages these links).
-
-`.vscode/` carries the F5 setup for this checkout: a `cargo build` task and a
-gdb (Linux) / cppvsdbg (Windows) launch config that reads the binary from
-`target/debug/`.
-
-`.cargo/config.toml` (gitignored, machine-local) points the warpui-kit crates
-at the sibling `warp-suite/kits/` checkout with cargo's `paths` override, so a
-build here uses the same kit sources as a build through
-`warp-suite/apps/<app>` and the two share the compiled kit artifacts. Kit
-breakpoints resolve to `kits/`, not to a `~/.cargo/git/checkouts` copy.
-`Cargo.toml` and `Cargo.lock` keep the pinned tag, so CI's `--locked` build is
-unaffected; delete the file to build against the tag again.
+The shared build cache and the `.cargo/config.toml` kit override are in
+[`local-setup.md`](../warp-suite/docs/agents/local-setup.md).
 
 The unit tests live beside the neutral modules (`cli`, `config`, `geometry`,
 `log`, `render`, `settings`, `zones`). There are no Linux tests for the Win32
@@ -159,17 +131,3 @@ and no installer.
 - Hide the console in the release binary; the log and `--dump-zones` are
   diagnostic surfaces.
 
-## Public history and secrets
-
-- Never commit a token, PAT, password, private IP, Wi-Fi SSID, home path or
-  personal email in file content. Use placeholders in docs and examples.
-- A commit's author and committer are public. Use a public identity (the
-  GitHub noreply address), never a private address.
-- Pass credentials through GitHub Actions secrets only; never echo or log
-  them.
-- Before publishing, force-pushing or adding a remote, run this over the
-  current tree and every ref:
-
-  ```sh
-  git grep -n -i -E '192\.168\.[0-9]+\.[0-9]+|10\.[0-9]+\.[0-9]+\.[0-9]+|/home/[a-z]+|ghp_|gho_|github_pat_|ghs_' -- .
-  ```
