@@ -7,21 +7,8 @@ of the retired .NET `Tools.SnapIt` companion.
 Part of the [warp suite](https://github.com/enginkirmaci/warp-suite). Windows
 only.
 
-## Install
-
-The normal way is the suite bundle, which installs every warp app at once.
-Download `warp-suite-<version>-windows-x64.zip` from the
-[suite release](https://github.com/enginkirmaci/warp-suite/releases), extract
-it, and run `install.cmd`. It installs under
-`%LOCALAPPDATA%\Programs\warp-suite` with a Start Menu folder. The same ZIP is
-portable: run the executables under `apps\` without installing.
-
-warp-snapit also ships on its own as a portable zip on
-[this repository's releases](https://github.com/enginkirmaci/warp-snapit/releases).
-There is no installer: the zip holds `warp-snapit.exe` and the default settings
-seed.
-
-The suite skips this app on Linux, and so does its Linux bundle.
+The install bundle, the per-app release assets and the app table are in
+[warp-suite's README](https://github.com/enginkirmaci/warp-suite#the-suite).
 
 ## Run
 
@@ -73,26 +60,6 @@ next to the exe.
 because this app links none of the `warpui-kit-*` crates) records startup, hook
 and overlay failures. It is capped: at 4 MB it rotates to `snapit.log.1`,
 replacing the previous one.
-
-## Siblings
-
-| App | What it adds |
-| --- | --- |
-| [warp-station](https://github.com/enginkirmaci/warp-station) | the workbench that launches this app and reads the same layouts |
-| [warp-agent](https://github.com/enginkirmaci/warp-agent) | the chat client |
-| [warp-notes](https://github.com/enginkirmaci/warp-notes) | per-repo markdown notes |
-| [warp-pomodoro](https://github.com/enginkirmaci/warp-pomodoro) | the focus timer |
-| [warp-flow](https://github.com/enginkirmaci/warp-flow) | the workflow engine |
-
-## Build and package
-
-```sh
-cargo build --release
-```
-
-The `release` workflow runs on `windows-latest` and stages the portable zip:
-`warp-snapit.exe` plus the default settings seed. The assets stay here under
-`packaging/`.
 
 ## License
 
