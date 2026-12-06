@@ -154,6 +154,84 @@ pub enum SplitDirection {
     Horizontal,
 }
 
+/// The invisible frame a window carries around its visible frame.
+///
+/// Windows reports two rectangles for a top-level window: `GetWindowRect`
+/// (`outer`, which includes the resize borders DWM draws invisibly) and
+/// `DWMWA_EXTENDED_FRAME_BOUNDS` (`visible`, the frame the user can see). The
+/// difference is the margin this type holds, in physical pixels, always
+/// non-negative: a negative difference means the DWM rect is *wider* than
+/// `GetWindowRect`, which happens on some styles and during a DPI transition,
+/// and shrinking a snap target for that would be wrong.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FrameMargins {
+    pub left: i32,
+    pub right: i32,
+    pub top: i32,
+    pub bottom: i32,
+}
+
+impl FrameMargins {
+    /// The margins implied by `outer` and `visible`, clamped to zero.
+    ///
+    /// Horizontally the difference is split evenly: the invisible resize
+    /// border is drawn on both sides. Vertically it is **all bottom**: the
+    /// invisible border is on the bottom edge only, because the caption sits
+    /// inside both rectangles and their top edges therefore coincide. The
+    /// original .NET helper reached the same conclusion by never touching
+    /// `target.top`; the difference is that here the decision is explicit and
+    /// a reported top margin (a style the port has not seen) is dropped
+    /// instead of silently shifting the window's caption off the zone.
+    ///
+    /// The differences saturate like every other sum in this module: a corrupt
+    /// monitor rectangle must not turn the margin into a debug-build panic.
+    pub fn between(outer: Rect, visible: Rect) -> Self {
+        let horizontal = outer.width().saturating_sub(visible.width()).max(0) / 2;
+        Self {
+            left: horizontal,
+            right: horizontal,
+            top: 0,
+            bottom: outer.height().saturating_sub(visible.height()).max(0),
+        }
+    }
+
+    pub fn is_zero(self) -> bool {
+        self.left == 0 && self.right == 0 && self.top == 0 && self.bottom == 0
+    }
+
+    /// `target` grown by these margins.
+    pub fn expand(self, target: Rect) -> Rect {
+        Rect {
+            left: target.left.saturating_sub(self.left),
+            top: target.top.saturating_sub(self.top),
+            right: target.right.saturating_add(self.right),
+            bottom: target.bottom.saturating_add(self.bottom),
+        }
+    }
+}
+
+/// Corrects a snap target for the window's invisible DWM frame, so the
+/// *visible* frame lands on the zone (the .NET `WindowPlacement` helper).
+///
+/// The margins are clamped to zero, so the correction can only grow the
+/// target; it can never shrink it into the empty rectangle `move_window`
+/// refuses. An empty target is returned unchanged: expanding a degenerate
+/// rectangle would *invent* a few pixels of window where the caller asked for
+/// none, and `move_window` would then happily place a window on it. A target
+/// whose result is still empty (only reachable through saturated arithmetic)
+/// is returned unchanged the same way, never inverted.
+pub fn expand_by_frame_margins(target: Rect, outer: Rect, visible: Rect) -> Rect {
+    if target.is_empty() {
+        return target;
+    }
+    let corrected = FrameMargins::between(outer, visible).expand(target);
+    if corrected.is_empty() {
+        target
+    } else {
+        corrected
+    }
+}
+
 /// Whether `window` covers its own monitor closely enough to count as
 /// fullscreen.
 ///
@@ -252,5 +330,82 @@ mod tests {
         let monitor = Rect::new(0, 0, 1920, 1080);
         assert!(!fills_monitor(Rect::default(), monitor));
         assert!(!fills_monitor(monitor, Rect::default()));
+    }
+
+    /// A normal frame: the invisible border splits evenly left and right and
+    /// is entirely on the bottom, so the caption stays on the zone's top edge.
+    #[test]
+    fn a_normal_frame_margin_expands_left_right_and_bottom() {
+        // the window's frame and its visible box: 8 px on each side, 8 px of
+        // invisible bottom border, top edges identical
+        let outer = Rect::new(100, 100, 1116, 724);
+        let visible = Rect::new(108, 100, 1108, 716);
+        let target = Rect::new(0, 0, 800, 600);
+
+        let margins = FrameMargins::between(outer, visible);
+        assert_eq!(margins.left, 8);
+        assert_eq!(margins.right, 8);
+        assert_eq!(margins.top, 0, "the caption is inside both rectangles");
+        assert_eq!(margins.bottom, 8);
+
+        assert_eq!(
+            expand_by_frame_margins(target, outer, visible),
+            Rect::new(-8, 0, 808, 608),
+            "left/right grow evenly, top is untouched, the bottom grows"
+        );
+    }
+
+    /// A zero margin is a no-op: the same rectangle comes back untouched.
+    #[test]
+    fn a_zero_frame_margin_leaves_the_target_alone() {
+        let same = Rect::new(10, 20, 810, 620);
+        assert_eq!(FrameMargins::between(same, same), FrameMargins::default());
+        assert!(FrameMargins::between(same, same).is_zero());
+        assert_eq!(
+            expand_by_frame_margins(same, same, same),
+            Rect::new(10, 20, 810, 620)
+        );
+    }
+
+    /// A negative margin (the DWM rect is wider than `GetWindowRect`, which
+    /// some styles and DPI transitions report) must not shrink the target:
+    /// the margins clamp to zero and the target passes through unchanged.
+    #[test]
+    fn a_negative_frame_margin_cannot_shrink_the_target() {
+        let outer = Rect::new(100, 100, 1100, 700);
+        let wider_visible = Rect::new(90, 90, 1110, 710);
+        let target = Rect::new(0, 0, 400, 300);
+
+        let margins = FrameMargins::between(outer, wider_visible);
+        assert_eq!(
+            margins,
+            FrameMargins::default(),
+            "a wider DWM rect yields no margin at all"
+        );
+        assert_eq!(
+            expand_by_frame_margins(target, outer, wider_visible),
+            Rect::new(0, 0, 400, 300),
+            "the target keeps its size instead of being shrunk"
+        );
+    }
+
+    /// A target that would collapse to empty is returned unchanged rather
+    /// than as an inverted rectangle `move_window` would refuse.
+    #[test]
+    fn a_target_that_would_collapse_is_returned_unchanged() {
+        let outer = Rect::new(100, 100, 1108, 708);
+        let visible = Rect::new(104, 100, 1104, 704);
+        // an empty target: every expansion still leaves right <= left
+        let empty = Rect::new(50, 50, 50, 50);
+        assert_eq!(
+            expand_by_frame_margins(empty, outer, visible),
+            empty,
+            "an empty target is not made more empty"
+        );
+
+        // saturated edges: `right += margin` cannot lower right, but an
+        // already-inverted target must not come back looking like a success
+        let inverted = Rect::new(100, 100, 40, 40);
+        assert_eq!(expand_by_frame_margins(inverted, outer, visible), inverted);
     }
 }

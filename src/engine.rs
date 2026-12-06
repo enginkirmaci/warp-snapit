@@ -463,11 +463,16 @@ impl Engine {
         }
         let identity = win32::window_identity(active.hwnd);
 
+        // The target is corrected for the window's invisible DWM frame so the
+        // *visible* frame lands on the zone. The arithmetic lives in
+        // `geometry`, where it is tested on every platform; only the FFI read
+        // stays in `win32`. A reported DWM rect that is empty is ignored: it
+        // carries no margin information, and expanding by it would be a lie.
         let mut rect = target.rect;
-        if let Some(with_margin) = win32::extended_frame_bounds(active.hwnd)
-            && !with_margin.is_empty()
+        if let Some(visible) = win32::extended_frame_bounds(active.hwnd)
+            && !visible.is_empty()
         {
-            win32::expand_by_frame_margins(&mut rect, active.rect, with_margin);
+            rect = crate::geometry::expand_by_frame_margins(rect, active.rect, visible);
         }
 
         // The target carries the DPI of the screen it was selected on; the

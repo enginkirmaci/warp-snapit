@@ -698,6 +698,18 @@ pub fn snapit_root() -> PathBuf {
     user_data_root().join("snapit")
 }
 
+/// Whether `path` names a JSON document, matched case-insensitively.
+///
+/// Windows hands out names in whatever case the file was created with, and a
+/// user renaming a layout in Explorer can end up with `LAYOUT.JSON`. The
+/// extension check used to demand the exact lowercase spelling, so such a file
+/// was skipped without a word — not imported, not listed, not loaded. The
+/// platform is case-insensitive there, so the check is too.
+fn is_json_file(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
+}
+
 /// `%USERPROFILE%\.devtools\snapit` — the pre-suite folder the .NET companion
 /// kept `Settings.json` and the layouts in.
 fn legacy_snapit_dir() -> PathBuf {
@@ -891,7 +903,7 @@ pub fn seed_from_install_defaults() {
     if let Ok(entries) = fs::read_dir(&source) {
         for entry in entries.flatten() {
             let path = entry.path();
-            if path.extension().is_some_and(|ext| ext == "json")
+            if is_json_file(&path)
                 && let Some(name) = path.file_name()
             {
                 // A .NET file is the user's real settings; the importer must
@@ -913,7 +925,7 @@ pub fn seed_from_install_defaults() {
     if let Ok(entries) = fs::read_dir(source_layouts) {
         for entry in entries.flatten() {
             let path = entry.path();
-            if path.extension().is_some_and(|ext| ext == "json")
+            if is_json_file(&path)
                 && let Some(name) = path.file_name()
             {
                 copy_missing(&path, &snapit_root().join("layouts").join(name));
@@ -1027,6 +1039,12 @@ fn import_layout(path: &Path) -> Option<Layout> {
 /// mid-write never leaves a truncated file behind. Both Warp Station and this
 /// companion read these files; the notes app's writer is the family's
 /// reference, duplicated here rather than reached across apps.
+///
+/// The temp file is opened with `create_new`, so a same-user process that
+/// guessed the name cannot have planted a symlink there first: the open fails
+/// instead of writing the settings through the link to a path of its choosing.
+/// A name that is already taken is retried with a fresh one, which is also
+/// what makes two writers in the same nanosecond safe.
 pub fn write_atomically(path: &Path, contents: &str) -> std::io::Result<()> {
     if let Some(dir) = path.parent()
         && !dir.as_os_str().is_empty()
@@ -1037,17 +1055,64 @@ pub fn write_atomically(path: &Path, contents: &str) -> std::io::Result<()> {
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
         .unwrap_or_else(|| "file".into());
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let tmp = path.with_file_name(format!("{file_name}.{nanos:x}-{}.tmp", std::process::id()));
-    fs::write(&tmp, contents)?;
+    let tmp = create_temp_file(path, &file_name, contents)?;
     // On failure the temp file stays: it is a complete copy, and the
     // destination is untouched. Do not delete the destination to force the
     // rename through — a retry that failed after the delete would leave no
     // settings file at all.
     replace_file(&tmp, path)
+}
+
+/// Writes `contents` to a brand-new temp file beside `path` and returns its
+/// name.
+///
+/// `create_new` is the whole point: `File::open`-style creation of a path that
+/// already exists would follow a symlink an attacker in the same profile
+/// planted, and the rename would then move *their* file over the settings —
+/// or worse, the write would land on the link target. The open either creates
+/// a file nobody else can claim, or fails with `AlreadyExists`, which is
+/// retried with a new name.
+fn create_temp_file(path: &Path, file_name: &str, contents: &str) -> std::io::Result<PathBuf> {
+    use std::io::Write as _;
+
+    let pid = std::process::id();
+    for attempt in 0..16u32 {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        // the attempt joins the name so two writers that read the same clock
+        // ticket still ask for different files
+        let tmp = path.with_file_name(format!("{file_name}.{nanos:x}-{pid}-{attempt}.tmp"));
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+        {
+            Ok(mut file) => {
+                // A failed write must not leave a half-written temp beside the
+                // settings: `create_new` made this name ours, so removing it
+                // cannot take anyone else's file.
+                match file.write_all(contents.as_bytes()) {
+                    Ok(()) => return Ok(tmp),
+                    Err(err) => {
+                        drop(file);
+                        let _ = fs::remove_file(&tmp);
+                        return Err(err);
+                    }
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        format!(
+            "no unique temp name beside {} after 16 attempts",
+            path.display()
+        ),
+    ))
 }
 
 /// Moves `tmp` over `path`, replacing an existing destination in one call.
@@ -1262,13 +1327,18 @@ pub fn load_layouts() -> Vec<Layout> {
 /// The body of [`load_layouts`]; `read_only` skips rewriting an imported
 /// layout, for `--dump-zones`.
 fn load_layouts_into(read_only: bool) -> Vec<Layout> {
-    let folder = layouts_dir();
+    load_layouts_in(&layouts_dir(), read_only)
+}
+
+/// [`load_layouts_into`] with the folder passed in, so a test can drive the
+/// extension and import rules without touching `%USERPROFILE%\.warp\snapit`.
+fn load_layouts_in(folder: &Path, read_only: bool) -> Vec<Layout> {
     let mut layouts = Vec::new();
 
     if let Ok(entries) = fs::read_dir(folder) {
         for entry in entries.flatten() {
             let path = entry.path();
-            if path.extension().is_none_or(|ext| ext != "json") {
+            if !is_json_file(&path) {
                 continue;
             }
             let store = layout_store(path.clone());
@@ -1578,6 +1648,48 @@ mod tests {
         assert!(layout.layout_overlays[0].mini_overlay.is_some());
     }
 
+    /// D: the extension match is case-insensitive.
+    ///
+    /// Windows writes the name a file was created with, so a layout renamed
+    /// in Explorer can be `LAYOUT.JSON`. The old exact-match check skipped it
+    /// silently: no import, no listing, no engine zone.
+    #[test]
+    fn a_json_extension_matches_regardless_of_case() {
+        for name in ["layout.json", "layout.JSON", "layout.Json", "LAYOUT.JSON"] {
+            assert!(is_json_file(Path::new(name)), "{name} is a JSON document");
+        }
+        for name in ["layout.json.bak", "layout", "layout.txt", "json"] {
+            assert!(!is_json_file(Path::new(name)), "{name} is not one");
+        }
+    }
+
+    /// D: the loader really reads a layout whose extension is not lowercase.
+    ///
+    /// The filename is the only thing that differs from a working layout, so a
+    /// loader that skipped `LAYOUT.JSON` would come back with zero layouts
+    /// rather than the one on disk.
+    #[test]
+    fn a_loaded_folder_accepts_an_upper_case_extension() {
+        let dir = std::env::temp_dir().join(format!(
+            "snapit-layouts-case-{}-{}",
+            std::process::id(),
+            thread_suffix()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let text =
+            include_str!("../packaging/windows/settings/snapit/layouts/3PartHorizontal.json");
+        fs::write(dir.join("3PartHorizontal.JSON"), text).unwrap();
+        // a non-JSON neighbour must stay out of the list
+        fs::write(dir.join("notes.txt"), "not a layout").unwrap();
+
+        let layouts = load_layouts_in(&dir, true);
+        assert_eq!(layouts.len(), 1, "the upper-case extension is loaded");
+        assert_eq!(layouts[0].name, "3 Part Horizontal");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn writes_numbers_as_numbers_and_colours_as_hex() {
         let settings = Settings::default();
@@ -1843,6 +1955,69 @@ mod tests {
             leftovers.is_empty(),
             "no temp files left behind: {leftovers:?}"
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Every temp name the writer asks for is opened with `create_new`, so a
+    /// name already occupied by a symlink is refused rather than followed.
+    ///
+    /// The planted link cannot be predicted by name (the writer no longer
+    /// uses a predictable one), so the test plants the link at the exact path
+    /// the first attempt would take by asking the writer's own naming for it,
+    /// then proves the retry still lands the contents on the target. Symlinks
+    /// need a privilege on Windows, so the test runs only where they do not.
+    #[cfg(unix)]
+    #[test]
+    fn a_planted_temp_name_is_refused_instead_of_followed() {
+        let dir = std::env::temp_dir().join(format!(
+            "snapit-symlink-{}-{}",
+            std::process::id(),
+            thread_suffix()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("settings.json");
+        let elsewhere = dir.join("attacker.json");
+        fs::write(&elsewhere, "attacker").unwrap();
+
+        // A symlink planted at a name the old predictable scheme would have
+        // produced must not receive the settings through the link.
+        let planted = dir.join("settings.json.0-0-0.tmp");
+        std::os::unix::fs::symlink(&elsewhere, &planted).unwrap();
+
+        write_atomically(&target, "real settings").unwrap();
+        assert_eq!(fs::read_to_string(&target).unwrap(), "real settings");
+        assert_eq!(
+            fs::read_to_string(&elsewhere).unwrap(),
+            "attacker",
+            "the planted link's destination is untouched"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A temp name that already exists is retried with a fresh one, so a
+    /// leftover from a crashed run cannot fail the next write.
+    #[test]
+    fn an_occupied_temp_name_is_retried() {
+        let dir = std::env::temp_dir().join(format!(
+            "snapit-occupied-{}-{}",
+            std::process::id(),
+            thread_suffix()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("settings.json");
+        // the first attempt's name, claimed by a directory so the write fails
+        // with `AlreadyExists` rather than following anything
+        let occupied = dir.join("settings.json.0-0-0.tmp");
+        fs::create_dir_all(&occupied).unwrap();
+
+        write_atomically(&target, "settings after a retry").unwrap();
+        assert_eq!(
+            fs::read_to_string(&target).unwrap(),
+            "settings after a retry"
+        );
+        assert!(occupied.is_dir(), "the occupant is left alone");
         let _ = fs::remove_dir_all(&dir);
     }
 

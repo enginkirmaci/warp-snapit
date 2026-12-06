@@ -420,15 +420,6 @@ pub fn extended_frame_bounds(hwnd: HWND) -> Option<Rect> {
     Some(Rect::new(rect.left, rect.top, rect.right, rect.bottom))
 }
 
-/// Corrects a target rectangle for the invisible DWM frame margins so the
-/// visible window frame lands on the zone (the .NET `WindowPlacement` helper).
-pub fn expand_by_frame_margins(target: &mut Rect, outer: Rect, with_margin: Rect) {
-    let margin_horizontal = (outer.width() - with_margin.width()) / 2;
-    target.left -= margin_horizontal;
-    target.right += margin_horizontal;
-    target.bottom += outer.height() - with_margin.height();
-}
-
 pub fn set_no_round_corners(hwnd: HWND) {
     let preference = DWMWCP_DONOTROUND;
     // SAFETY: DWMWA_WINDOW_CORNER_PREFERENCE is a DWORD-sized value and
