@@ -16,7 +16,7 @@ use windows::Win32::Graphics::Gdi::{
     AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION,
     CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DISPLAY_DEVICEW, DeleteDC, DeleteObject,
     EnumDisplayDevicesW, EnumDisplayMonitors, GetMonitorInfoW, HDC, HGDIOBJ, HMONITOR,
-    MONITORINFOEXW, SelectObject,
+    MONITOR_DEFAULTTONEAREST, MONITORINFO, MONITORINFOEXW, MonitorFromWindow, SelectObject,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForSystem, MDT_EFFECTIVE_DPI};
@@ -24,18 +24,21 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, VK_LBUTTON, VK_MBUTTON, VK_RBUTTON, VK_XBUTTON1, VK_XBUTTON2,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DestroyWindow, EDD_GET_DEVICE_INTERFACE_NAME, GWL_STYLE, GetCursorPos,
-    GetDesktopWindow, GetForegroundWindow, GetSystemMetrics, GetWindowLongW, GetWindowRect,
-    GetWindowTextW, HWND_TOP, HWND_TOPMOST, RegisterClassW, SM_CYCAPTION, SM_CYFIXEDFRAME, SW_HIDE,
-    SW_SHOWNOACTIVATE, SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW,
-    SetWindowPos, ShowWindow, ULW_ALPHA, UpdateLayeredWindow, WINDOW_EX_STYLE, WINDOW_STYLE,
-    WNDCLASS_STYLES, WNDCLASSW, WNDPROC, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    CreateWindowExW, DestroyWindow, EDD_GET_DEVICE_INTERFACE_NAME, GWL_STYLE, GetClassNameW,
+    GetCursorPos, GetForegroundWindow, GetSystemMetrics, GetWindowLongW, GetWindowRect,
+    GetWindowTextW, HWND_TOP, HWND_TOPMOST, IsWindow, RegisterClassW, SM_CYCAPTION,
+    SM_CYFIXEDFRAME, SW_HIDE, SW_SHOWNOACTIVATE, SW_SHOWNORMAL, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SetWindowPos, ShowWindow, ShowWindowAsync, ULW_ALPHA,
+    UpdateLayeredWindow, WINDOW_EX_STYLE, WINDOW_STYLE, WNDCLASS_STYLES, WNDCLASSW, WNDPROC,
+    WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::core::BOOL;
 use windows::core::{PCWSTR, w};
 
 use crate::geometry::Rect;
+use crate::geometry::fills_monitor;
+use crate::identity::WindowIdentity;
 use crate::settings::MouseButton;
 
 // ---------------------------------------------------------------------------
@@ -285,14 +288,62 @@ pub fn window_rect(hwnd: HWND) -> Option<Rect> {
     Some(Rect::new(rect.left, rect.top, rect.right, rect.bottom))
 }
 
+/// The window class name (`GetClassNameW`); empty when it cannot be read.
+pub fn window_class(hwnd: HWND) -> String {
+    let mut buffer = [0u16; 256];
+    // SAFETY: `buffer` is a valid output slice for GetClassNameW, which writes
+    // at most its length in UTF-16 units and returns 0 on failure.
+    let length = unsafe { GetClassNameW(hwnd, &mut buffer) };
+    if length <= 0 {
+        String::new()
+    } else {
+        String::from_utf16_lossy(&buffer[..length as usize])
+    }
+}
+
+/// What this window calls itself right now, for [`WindowIdentity`].
+pub fn window_identity(hwnd: HWND) -> WindowIdentity {
+    WindowIdentity::new(window_class(hwnd), window_text(hwnd))
+}
+
+/// Whether `hwnd` is still a live window (it may have been destroyed since the
+/// drag started).
+pub fn is_window(hwnd: HWND) -> bool {
+    // SAFETY: IsWindow only reads the handle's validity; it never dereferences.
+    unsafe { IsWindow(Some(hwnd)).as_bool() }
+}
+
+/// `rcMonitor` of the monitor a window is on, as a [`Rect`].
+///
+/// `MonitorFromWindow` with `MONITOR_DEFAULTTONEAREST` never fails for a live
+/// window — a window moved off every screen resolves to the nearest monitor.
+pub fn window_monitor_rect(hwnd: HWND) -> Option<Rect> {
+    // SAFETY: MonitorFromWindow only reads the handle; GetMonitorInfoW fills a
+    // MONITORINFO whose cbSize is set correctly.
+    unsafe {
+        let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        if monitor.is_invalid() {
+            return None;
+        }
+        let mut info = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if !GetMonitorInfoW(monitor, &mut info).as_bool() {
+            return None;
+        }
+        Some(Rect::new(
+            info.rcMonitor.left,
+            info.rcMonitor.top,
+            info.rcMonitor.right,
+            info.rcMonitor.bottom,
+        ))
+    }
+}
+
 pub fn is_window_visible(hwnd: HWND) -> bool {
     // SAFETY: IsWindowVisible only reads the window's state.
     unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindowVisible(hwnd).as_bool() }
-}
-
-pub fn desktop_rect() -> Option<Rect> {
-    // SAFETY: GetDesktopWindow takes no parameters.
-    window_rect(unsafe { GetDesktopWindow() })
 }
 
 /// Matches the .NET `IsAllowedWindowStyle` quirk: it reads `GWL_STYLE` and
@@ -305,7 +356,9 @@ pub fn is_allowed_window_style(hwnd: HWND) -> bool {
 }
 
 pub fn is_fullscreen(info: &WindowInfo) -> bool {
-    desktop_rect().is_some_and(|desktop| desktop == info.rect)
+    // Compare against the monitor this window is on, not the desktop box that
+    // spans every monitor: see `geometry::fills_monitor`.
+    window_monitor_rect(info.hwnd).is_some_and(|monitor| fills_monitor(info.rect, monitor))
 }
 
 /// Places `hwnd` on `rect`, un-minimising it first.
@@ -327,10 +380,17 @@ pub fn move_window(hwnd: HWND, rect: Rect) -> Result<()> {
     // caller's behalf; both calls only change position, size, visibility, and
     // the out-params are none.
     unsafe {
-        // A minimised window keeps its restored size; ShowWindow's own result
+        // A minimised window keeps its restored size; the call's own result
         // only says whether it *was* visible before, so a failure is not
         // reported — SetWindowPos below is the call whose result matters.
-        let _ = ShowWindow(hwnd, SW_SHOWNORMAL);
+        //
+        // `ShowWindowAsync`, not `ShowWindow`: the latter is synchronous for
+        // another process's window and blocks until that process answers, so a
+        // hung app would stall the engine thread and its message pump with the
+        // overlays still painted — long enough for Windows to evict the
+        // low-level hooks past `LowLevelHooksTimeout`. This pairs with the
+        // `SWP_ASYNCWINDOWPOS` on the SetWindowPos below.
+        let _ = ShowWindowAsync(hwnd, SW_SHOWNORMAL);
         SetWindowPos(
             hwnd,
             Some(HWND_TOP),
@@ -338,7 +398,7 @@ pub fn move_window(hwnd: HWND, rect: Rect) -> Result<()> {
             rect.top,
             rect.width(),
             rect.height(),
-            SWP_SHOWWINDOW | windows::Win32::UI::WindowsAndMessaging::SWP_ASYNCWINDOWPOS,
+            SWP_SHOWWINDOW | SWP_ASYNCWINDOWPOS,
         )
     }
     .map_err(|err| anyhow!("SetWindowPos failed: {err}"))

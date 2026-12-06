@@ -159,21 +159,44 @@ impl<'de> Deserialize<'de> for Color {
 // Point / Size
 // ---------------------------------------------------------------------------
 
-fn pair_from_str<E: de::Error>(value: &str) -> Result<(f32, f32), E> {
+/// The largest magnitude a layout coordinate may carry. `zones` narrows these
+/// into `i32` pixels, so a larger value is not representable there.
+///
+/// The bound is stated in `f32` terms on purpose: `f32` cannot represent
+/// `i32::MAX` exactly, so `i32::MAX as f32` is 2^31 and a coordinate written
+/// as `2147483647` arrives as that. Everything up to it is accepted, and
+/// `zones` clamps the 2^31 edge onto `i32::MAX` when it narrows.
+const MAX_ABS_COORDINATE: f64 = i32::MAX as f32 as f64;
+
+/// Validates one coordinate of a `"x,y"` pair: a layout is user data, and
+/// `"inf,0"` or `"1e40,0"` would otherwise reach the pixel arithmetic.
+fn coordinate<E: de::Error>(field: &str, value: f32) -> Result<f32, E> {
+    if !value.is_finite() {
+        return Err(E::custom(format!(
+            "{field} must be a finite number, got {value}"
+        )));
+    }
+    if f64::from(value).abs() > MAX_ABS_COORDINATE {
+        return Err(E::custom(format!("{field} is out of range: {value}")));
+    }
+    Ok(value)
+}
+
+fn pair_from_str<E: de::Error>(value: &str, field: &str) -> Result<(f32, f32), E> {
     let mut parts = value.split(',');
     let first = parts
         .next()
-        .ok_or_else(|| E::custom("expected \"x,y\""))?
+        .ok_or_else(|| E::custom(format!("{field}: expected \"x,y\"")))?
         .trim()
         .parse::<f32>()
-        .map_err(|_| E::custom(format!("invalid number in \"{value}\"")))?;
+        .map_err(|_| E::custom(format!("{field}: invalid number in \"{value}\"")))?;
     let second = parts
         .next()
-        .ok_or_else(|| E::custom("expected \"x,y\""))?
+        .ok_or_else(|| E::custom(format!("{field}: expected \"x,y\"")))?
         .trim()
         .parse::<f32>()
-        .map_err(|_| E::custom(format!("invalid number in \"{value}\"")))?;
-    Ok((first, second))
+        .map_err(|_| E::custom(format!("{field}: invalid number in \"{value}\"")))?;
+    Ok((coordinate(field, first)?, coordinate(field, second)?))
 }
 
 impl Serialize for Point {
@@ -194,14 +217,14 @@ impl<'de> Deserialize<'de> for Point {
             }
 
             fn visit_str<E: de::Error>(self, value: &str) -> Result<Point, E> {
-                let (x, y) = pair_from_str(value)?;
+                let (x, y) = pair_from_str(value, "point")?;
                 Ok(Point::new(x, y))
             }
 
             fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Point, A::Error> {
                 let x = seq.next_element::<f32>()?.unwrap_or(0.0);
                 let y = seq.next_element::<f32>()?.unwrap_or(0.0);
-                Ok(Point::new(x, y))
+                Ok(Point::new(coordinate("point", x)?, coordinate("point", y)?))
             }
 
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Point, A::Error> {
@@ -216,7 +239,7 @@ impl<'de> Deserialize<'de> for Point {
                         }
                     }
                 }
-                Ok(Point::new(x, y))
+                Ok(Point::new(coordinate("point", x)?, coordinate("point", y)?))
             }
         }
 
@@ -242,14 +265,17 @@ impl<'de> Deserialize<'de> for Size {
             }
 
             fn visit_str<E: de::Error>(self, value: &str) -> Result<Size, E> {
-                let (width, height) = pair_from_str(value)?;
+                let (width, height) = pair_from_str(value, "size")?;
                 Ok(Size::new(width, height))
             }
 
             fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Size, A::Error> {
                 let width = seq.next_element::<f32>()?.unwrap_or(0.0);
                 let height = seq.next_element::<f32>()?.unwrap_or(0.0);
-                Ok(Size::new(width, height))
+                Ok(Size::new(
+                    coordinate("size", width)?,
+                    coordinate("size", height)?,
+                ))
             }
 
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Size, A::Error> {
@@ -264,7 +290,10 @@ impl<'de> Deserialize<'de> for Size {
                         }
                     }
                 }
-                Ok(Size::new(width, height))
+                Ok(Size::new(
+                    coordinate("size", width)?,
+                    coordinate("size", height)?,
+                ))
             }
         }
 
@@ -276,42 +305,103 @@ impl<'de> Deserialize<'de> for Size {
 // Flexible numbers
 // ---------------------------------------------------------------------------
 
+/// The largest magnitude a numeric setting may carry. Everything this schema
+/// stores as a number is a pixel, DIP or millisecond value, so nothing
+/// legitimate comes near `i32::MAX`; a larger value could only saturate the
+/// `i32` arithmetic in `zones`.
+const MAX_ABS_NUMBER: f64 = i32::MAX as f64;
+
 /// Accepts a JSON number or a numeric string (System.Text.Json writes numbers
 /// as strings in some SnapIt versions).
 pub fn number_from_value<E: de::Error>(value: &serde_json::Value) -> Result<f64, E> {
-    match value {
-        serde_json::Value::Number(n) => n.as_f64().ok_or_else(|| E::custom("number out of range")),
+    number_from_value_for(value, "number")
+}
+
+/// [`number_from_value`] with the field named in the error.
+///
+/// A user-edited `"inf"` or `"NaN"` parses as an `f64` but is not a number the
+/// engine can use: `NaN` compares false against every bound and `inf` overflows
+/// the pixel arithmetic it is later narrowed into. Both are refused here, at
+/// the parse edge, where the error can name the key.
+fn number_from_value_for<E: de::Error>(value: &serde_json::Value, field: &str) -> Result<f64, E> {
+    let number = match value {
+        serde_json::Value::Number(n) => n
+            .as_f64()
+            .ok_or_else(|| E::custom(format!("{field}: number out of range")))?,
         serde_json::Value::String(s) => s
             .trim()
             .parse::<f64>()
-            .map_err(|_| E::custom(format!("invalid number: {s}"))),
-        other => Err(E::custom(format!("expected a number, got {other}"))),
+            .map_err(|_| E::custom(format!("{field}: invalid number: {s}")))?,
+        other => {
+            return Err(E::custom(format!(
+                "{field}: expected a number, got {other}"
+            )));
+        }
+    };
+
+    finite_in_range(number, field)
+}
+
+/// The shared bound every flexible number takes: finite, and small enough to
+/// survive being narrowed into the engine's `i32` pixel and millisecond fields.
+fn finite_in_range<E: de::Error>(number: f64, field: &str) -> Result<f64, E> {
+    if !number.is_finite() {
+        return Err(E::custom(format!(
+            "{field}: must be a finite number, got {number}"
+        )));
     }
+    if number.abs() > MAX_ABS_NUMBER {
+        return Err(E::custom(format!("{field}: number out of range: {number}")));
+    }
+    Ok(number)
 }
 
 fn de_f64_flexible<'de, D: Deserializer<'de>>(deserializer: D) -> Result<f64, D::Error> {
     let value = serde_json::Value::deserialize(deserializer)?;
-    number_from_value(&value)
+    number_from_value_for(&value, "opacity")
 }
 
 fn de_i32_flexible<'de, D: Deserializer<'de>>(deserializer: D) -> Result<i32, D::Error> {
     let value = serde_json::Value::deserialize(deserializer)?;
-    number_from_value(&value).map(|n| n.round() as i32)
+    let number = number_from_value_for(&value, "mouse_drag_delay")?;
+    // `number_from_value_for` already bounds the magnitude, but rounding can
+    // still land one past `i32::MAX`; cast only after the check.
+    let rounded = number.round();
+    if !(f64::from(i32::MIN)..=f64::from(i32::MAX)).contains(&rounded) {
+        return Err(D::Error::custom(format!(
+            "mouse_drag_delay: out of range: {number}"
+        )));
+    }
+    Ok(rounded as i32)
 }
 
 /// `Thickness` is written as `1`, `"1"`, `"1,2"` or `"1,2,3,4"`; only the
 /// uniform value matters to SnapIt.
-fn de_thickness<'de, D: Deserializer<'de>>(deserializer: D) -> Result<f64, D::Error> {
+fn de_thickness_for<'de, D: Deserializer<'de>>(
+    deserializer: D,
+    field: &str,
+) -> Result<f64, D::Error> {
     let value = serde_json::Value::deserialize(deserializer)?;
     match &value {
         serde_json::Value::String(s) => {
             let first = s.split(',').next().unwrap_or(s).trim();
-            first
+            // "inf" is a valid f64 and not a valid thickness, so the string
+            // takes the same finite/range check a bare number does
+            let parsed = first
                 .parse::<f64>()
-                .map_err(|_| D::Error::custom(format!("invalid thickness: {s}")))
+                .map_err(|_| D::Error::custom(format!("{field}: invalid thickness: {s}")))?;
+            finite_in_range(parsed, field)
         }
-        _ => number_from_value(&value),
+        _ => number_from_value_for(&value, field),
     }
+}
+
+fn de_border_thickness<'de, D: Deserializer<'de>>(deserializer: D) -> Result<f64, D::Error> {
+    de_thickness_for(deserializer, "border_thickness")
+}
+
+fn de_area_padding<'de, D: Deserializer<'de>>(deserializer: D) -> Result<f64, D::Error> {
+    de_thickness_for(deserializer, "area_padding")
 }
 
 // ---------------------------------------------------------------------------
@@ -325,7 +415,7 @@ pub struct Theme {
     pub highlight_color: Color,
     pub overlay_color: Color,
     pub border_color: Color,
-    #[serde(deserialize_with = "de_thickness")]
+    #[serde(deserialize_with = "de_border_thickness")]
     pub border_thickness: f64,
     #[serde(deserialize_with = "de_f64_flexible")]
     pub opacity: f64,
@@ -437,7 +527,7 @@ pub struct Layout {
     pub size: Size,
     pub layout_lines: Vec<LayoutLine>,
     pub layout_overlays: Vec<LayoutOverlay>,
-    #[serde(deserialize_with = "de_thickness")]
+    #[serde(deserialize_with = "de_area_padding")]
     pub area_padding: f64,
 }
 
@@ -636,12 +726,38 @@ fn legacy_excluded_applications_file() -> PathBuf {
     snapit_root().join("ExcludedApplicationSettings.json")
 }
 
+/// True only when both paths canonicalise to the same existing file.
+///
+/// The comparison must be positive: comparing `Option`s let two *failed*
+/// canonicalisations read as one file (`None == None`), so a locked or
+/// vanished pair looked like a collision. `retire_legacy` would then keep a
+/// genuine legacy file forever, and the import path would believe two distinct
+/// files were the same. A pair that cannot be canonicalised is "not known to
+/// be one file", which is the answer both callers need.
 fn same_file(left: &Path, right: &Path) -> bool {
-    left.exists() && right.exists() && fs::canonicalize(left).ok() == fs::canonicalize(right).ok()
+    matches!(
+        (fs::canonicalize(left), fs::canonicalize(right)),
+        (Ok(a), Ok(b)) if a == b
+    )
+}
+
+/// True only when `legacy` is *known* to be a different file from `current`.
+///
+/// The two callers read the legacy file instead of the current one, so an
+/// unprovable comparison must not choose it: a `current` file that exists but
+/// cannot be canonicalised (locked, permission denied) is read itself rather
+/// than shop the import a possibly-unrelated `legacy` path.
+fn legacy_is_separate(legacy: &Path, current: &Path) -> bool {
+    legacy.exists() && current.exists() && !same_file(legacy, current)
 }
 
 fn retire_legacy(legacy: &Path, current: &Path) {
-    if legacy.exists() && !same_file(legacy, current) {
+    // Deleting needs positive proof that the two are different: on Windows
+    // `Settings.json` and `settings.json` are one file, and a pair we cannot
+    // canonicalise could be exactly that pair. Leaving an unprovable legacy
+    // file behind costs one import attempt; deleting the wrong one costs the
+    // user's settings.
+    if legacy_is_separate(legacy, current) {
         let _ = fs::remove_file(legacy);
     }
 }
@@ -1017,7 +1133,7 @@ fn load_settings_paths(
     match store.load() {
         Ok(settings) => settings,
         Err(err) if err.needs_import() => {
-            let source = if legacy.exists() && !same_file(&legacy, &path) {
+            let source = if legacy_is_separate(&legacy, &path) {
                 legacy.clone()
             } else {
                 path.clone()
@@ -1090,7 +1206,7 @@ fn load_excluded_applications_into(read_only: bool) -> Vec<ExcludedApplication> 
         match store.load() {
             Ok(_) => {}
             Err(err) if err.needs_import() => {
-                let source = if legacy.exists() && !same_file(&legacy, &path) {
+                let source = if legacy_is_separate(&legacy, &path) {
                     legacy.clone()
                 } else {
                     path.clone()
@@ -1289,6 +1405,27 @@ impl Settings {
 mod tests {
     use super::*;
 
+    /// A path suffix unique to this thread, so the temp-dir tests in one
+    /// binary do not collide with each other.
+    fn thread_suffix() -> String {
+        let id = format!("{:?}", std::thread::current().id());
+        id.replace(['(', ')'], "")
+    }
+
+    /// The error text the loader reports for `text`: the field name and
+    /// serde's reason.
+    fn parse_error<T: de::DeserializeOwned + std::fmt::Debug>(text: &str) -> String {
+        let mut value: serde_json::Value = serde_json::from_str(config::strip_bom(text)).unwrap();
+        value
+            .as_object_mut()
+            .expect("a document")
+            .remove(config::VERSION_KEY);
+        config::strip_keys(&mut value, RETIRED_KEYS, OPAQUE_KEYS);
+        serde_json::from_value::<T>(value)
+            .expect_err("the document must be refused")
+            .to_string()
+    }
+
     #[test]
     fn color_parse_takes_ascii_hex_only() {
         // 8 *bytes* of a multi-byte string must not slice inside a char
@@ -1340,6 +1477,66 @@ mod tests {
         );
     }
 
+    /// The comparison must be a positive one. Two paths that both fail to
+    /// canonicalise used to compare equal through `Option` equality
+    /// (`None == None`), so a pair of *missing* files — or a locked one —
+    /// looked like the same file. `retire_legacy` then kept a genuine legacy
+    /// file forever, and the import path could read the wrong file.
+    #[test]
+    fn two_unreadable_paths_are_not_the_same_file() {
+        let missing = std::env::temp_dir().join(format!(
+            "snapit-missing-{}-{}",
+            std::process::id(),
+            thread_suffix(),
+        ));
+        let other = missing.with_extension("also-missing");
+        let _ = fs::remove_file(&missing);
+        let _ = fs::remove_file(&other);
+
+        assert!(
+            !same_file(&missing, &other),
+            "two canonicalisation failures are not one file"
+        );
+        assert!(
+            !same_file(&missing, &missing),
+            "even the same missing path is not provably one file"
+        );
+        assert!(!legacy_is_separate(&missing, &other), "neither exists");
+    }
+
+    /// `retire_legacy` only deletes when both paths canonicalise and differ.
+    /// An unprovable pair stays on disk: the cost of a stale file is one more
+    /// import attempt, the cost of deleting the just-written one is the user's
+    /// settings.
+    #[test]
+    fn an_unprovable_legacy_file_is_kept() {
+        let dir = std::env::temp_dir().join(format!(
+            "snapit-retire-{}-{}",
+            std::process::id(),
+            thread_suffix(),
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let legacy = dir.join("OldSettings.json");
+        let current = dir.join("settings.json");
+        fs::write(&legacy, "{}").unwrap();
+
+        // `current` does not exist, so the pair cannot be proven distinct.
+        retire_legacy(&legacy, &current);
+        assert!(
+            legacy.exists(),
+            "a legacy file is not retired against a file that cannot be compared"
+        );
+
+        // Two genuinely different files: the legacy one goes.
+        fs::write(&current, "{}").unwrap();
+        retire_legacy(&legacy, &current);
+        assert!(!legacy.exists(), "a distinct legacy file is retired");
+        assert!(current.exists(), "the file just written survives");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     /// The native name and the .NET name differ only by case, so on Windows
     /// they are one file: `settings_file()` and `legacy_settings_file()` can
     /// never be treated as two, and every fixture must use distinct names to
@@ -1388,6 +1585,99 @@ mod tests {
         assert!(json.contains("\"mouse_drag_delay\":20"));
         assert!(json.contains("\"border_thickness\":1.0"));
         assert!(json.contains("\"highlight_color\":\"#C8000000\""));
+    }
+
+    /// A user-edited settings file is not a trusted one. `"inf"`, `"NaN"` and
+    /// `"1e40"` all parse as `f64`, and each used to get through: `NaN` then
+    /// compares false against every bound, `inf` overflows the `i32` zone
+    /// arithmetic, and `1e40` saturates a `round() as i32` cast to
+    /// `i32::MAX`. Refusing them at the parse edge names the key in the
+    /// report the owner reads.
+    #[test]
+    fn non_finite_and_huge_numbers_are_refused() {
+        for value in [
+            "\"inf\"", "\"-inf\"", "\"NaN\"", "\"1e40\"", "1e40", "1e300",
+        ] {
+            let text = format!(r#"{{"schema_version":1,"mouse_drag_delay":{value}}}"#);
+            let err = parse_error::<Settings>(&text);
+            assert!(
+                err.contains("mouse_drag_delay"),
+                "the error names the field for {value}: {err}"
+            );
+        }
+
+        // A real number still loads, and the string form the .NET writer used
+        // still loads.
+        for value in ["20", "\"20\""] {
+            let text = format!(r#"{{"schema_version":1,"mouse_drag_delay":{value}}}"#);
+            let settings = parse_native::<Settings>(&text).expect("a finite delay loads");
+            assert_eq!(settings.mouse_drag_delay, 20);
+        }
+    }
+
+    #[test]
+    fn non_finite_and_huge_floats_are_refused() {
+        for value in ["\"inf\"", "\"NaN\"", "\"1e40\"", "1e40"] {
+            let text = format!(r#"{{"schema_version":1,"theme":{{"opacity":{value}}}}}"#);
+            let err = parse_error::<Settings>(&text);
+            assert!(err.contains("opacity"), "the error names the field: {err}");
+
+            let text = format!(r#"{{"schema_version":1,"theme":{{"border_thickness":{value}}}}}"#);
+            let err = parse_error::<Settings>(&text);
+            assert!(
+                err.contains("border_thickness"),
+                "the error names the field: {err}"
+            );
+        }
+    }
+
+    /// `"x,y"` is the layout encoding (`Point`/`Size`), and it parses `f32`:
+    /// `"inf,0"` used to reach the pixmap and zone arithmetic as an infinity.
+    #[test]
+    fn a_point_or_size_must_be_finite_and_in_range() {
+        for pair in ["\"inf,0\"", "\"0,NaN\"", "\"-inf,0\"", "\"1e40,0\""] {
+            let text = format!(
+                r##"{{"schema_version":1,"size":"100,100","layout_lines":[{{"point":{pair}}}]}}"##
+            );
+            let err = parse_error::<Layout>(&text);
+            assert!(err.contains("point"), "the error names the field: {err}");
+        }
+
+        // The same bound on a `Size` and on the overlay/mini points, which are
+        // separate deserialize paths.
+        for pair in ["\"inf,0\"", "\"1e40,0\""] {
+            let text = format!(
+                r##"{{"schema_version":1,"size":{pair},"layout_overlays":[{{"point":{pair},"size":{pair},"mini_overlay":{{"point":{pair}}}}}]}}"##
+            );
+            let err = parse_error::<Layout>(&text);
+            assert!(
+                err.contains("size") || err.contains("point"),
+                "the error names the field: {err}"
+            );
+        }
+
+        // `i32::MAX` itself still parses (the zone math is what has to cope
+        // with it), and the shipped layout's fractional values are untouched.
+        let text = format!(
+            r##"{{"schema_version":1,"size":"100,100","layout_lines":[{{"point":"{},0"}}]}}"##,
+            i32::MAX
+        );
+        let layout = parse_native::<Layout>(&text).expect("i32::MAX is in range");
+        assert_eq!(layout.layout_lines[0].point.x, MAX_ABS_COORDINATE as f32);
+    }
+
+    /// `number_from_value` is the public helper the importers reach for; it
+    /// takes the same bound.
+    #[test]
+    fn number_from_value_refuses_non_finite() {
+        for json in ["\"inf\"", "\"NaN\"", "\"1e40\""] {
+            let value: serde_json::Value = serde_json::from_str(json).unwrap();
+            let parsed: Result<f64, serde_json::Error> = number_from_value(&value);
+            assert!(parsed.is_err(), "{json} must be refused");
+        }
+        let value: serde_json::Value = serde_json::from_str("1.5").unwrap();
+        let parsed: Result<f64, serde_json::Error> = number_from_value(&value);
+        assert_eq!(parsed.unwrap(), 1.5);
     }
 
     #[test]

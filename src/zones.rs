@@ -102,12 +102,12 @@ impl MonitorZones {
             let size = line.size.scale(fx, fy);
             let (a, b) = match line.split_direction {
                 SplitDirection::Vertical => (
-                    (start.x as i32, start.y as i32),
-                    (start.x as i32, (start.y + size.height) as i32),
+                    (pixel(start.x), pixel(start.y)),
+                    (pixel(start.x), pixel(start.y + size.height)),
                 ),
                 SplitDirection::Horizontal => (
-                    (start.x as i32, start.y as i32),
-                    ((start.x + size.width) as i32, start.y as i32),
+                    (pixel(start.x), pixel(start.y)),
+                    (pixel(start.x + size.width), pixel(start.y)),
                 ),
             };
             segments.push(Segment {
@@ -127,8 +127,10 @@ impl MonitorZones {
             .collect();
 
         let mut areas = find_rectangles(width.max(0), height.max(0), &segments);
-        let pad_x = (layout.area_padding * dpi_scale as f64).round() as i32;
-        let pad_y = (layout.area_padding * dpi_scale as f64).round() as i32;
+        // The padding reaches `Rect::inset`, whose subtraction can overflow an
+        // `i32` for a padding this large; clamp before narrowing.
+        let pad_x = pixel_rounded(layout.area_padding * f64::from(dpi_scale));
+        let pad_y = pad_x;
         if pad_x != 0 || pad_y != 0 {
             areas = areas
                 .into_iter()
@@ -144,10 +146,10 @@ impl MonitorZones {
         let mut overlays = Vec::with_capacity(layout.layout_overlays.len());
         for overlay in &layout.layout_overlays {
             let full = Rect::from_size(
-                (overlay.point.x * fx) as i32,
-                (overlay.point.y * fy) as i32,
-                (overlay.size.width * fx) as i32,
-                (overlay.size.height * fy) as i32,
+                pixel(overlay.point.x * fx),
+                pixel(overlay.point.y * fy),
+                pixel(overlay.size.width * fx),
+                pixel(overlay.size.height * fy),
             );
             if full.is_empty() {
                 continue;
@@ -155,15 +157,15 @@ impl MonitorZones {
 
             let mini = match &overlay.mini_overlay {
                 Some(mini) => Rect::from_size(
-                    (mini.point.x * fx) as i32,
-                    (mini.point.y * fy) as i32,
-                    (mini.size.width * fx) as i32,
-                    (mini.size.height * fy) as i32,
+                    pixel(mini.point.x * fx),
+                    pixel(mini.point.y * fy),
+                    pixel(mini.size.width * fx),
+                    pixel(mini.size.height * fy),
                 ),
                 None => {
                     // SnapOverlay.SetPos(null): 30% of the full zone, centred.
-                    let width = (full.width() as f32 * 0.3) as i32;
-                    let height = (full.height() as f32 * 0.3) as i32;
+                    let width = pixel(full.width() as f32 * 0.3);
+                    let height = pixel(full.height() as f32 * 0.3);
                     Rect::from_size(
                         full.left + (full.width() - width) / 2,
                         full.top + (full.height() - height) / 2,
@@ -238,6 +240,33 @@ fn distance_sq(origin: (i32, i32), x: i32, y: i32) -> i64 {
     dx * dx + dy * dy
 }
 
+/// Narrows a layout coordinate to physical pixels, truncating toward zero the
+/// way the `as i32` cast it replaces did (the .NET app's integer conversion
+/// truncates too), and clamping instead of wrapping.
+///
+/// An `f32 as i32` cast already saturates at the bounds but turns `NaN` into
+/// `0`; the settings parser rejects both, so this is the second line of
+/// defence for the values computed here (the scaled 30% previews) rather than
+/// read from disk. A zone at the coordinate extreme is a wrong zone, not a
+/// panicking engine.
+fn pixel(value: f32) -> i32 {
+    narrow(f64::from(value).trunc())
+}
+
+/// [`pixel`] for a fractional value rounded to the nearest pixel first: the
+/// area padding is a fractional DIP count and the .NET app rounds it.
+fn pixel_rounded(value: f64) -> i32 {
+    narrow(value.round())
+}
+
+fn narrow(value: f64) -> i32 {
+    if value.is_nan() {
+        0
+    } else {
+        value.clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Rectangle finder (Cyotek Slice Rectangle Sample, as used by SnapIt)
 // ---------------------------------------------------------------------------
@@ -291,8 +320,16 @@ fn fix_points(segments: &mut [Segment]) {
     }
 
     const TOLERANCE: i32 = 4;
-    let in_range =
-        |value: i32, candidate: i32| value - TOLERANCE < candidate && candidate < value + TOLERANCE;
+    // The comparison runs in `i64`: `value + TOLERANCE` overflows an `i32` at
+    // `i32::MAX`, which debug builds panic on and release builds wrap into a
+    // negative bound. A coordinate that large is only reachable through a
+    // corrupt layout, but a corrupt layout must not take the engine down.
+    let in_range = |value: i32, candidate: i32| {
+        let value = i64::from(value);
+        let candidate = i64::from(candidate);
+        let tolerance = i64::from(TOLERANCE);
+        value - tolerance < candidate && candidate < value + tolerance
+    };
 
     for segment in segments.iter_mut().skip(4) {
         let location_x = xs.iter().copied().find(|&x| in_range(segment.a.0, x));
@@ -438,25 +475,36 @@ fn find_line_intersection(
     start2: (i32, i32),
     end2: (i32, i32),
 ) -> Option<(i32, i32)> {
-    let denom =
-        (end1.0 - start1.0) * (end2.1 - start2.1) - (end1.1 - start1.1) * (end2.0 - start2.0);
+    // Every difference and product below is an `i32` overflow waiting to
+    // happen at the coordinate extremes, so the algebra runs in `i64` and the
+    // result is narrowed only after the range check.
+    let [x1, y1, x2, y2, x3, y3, x4, y4] = [
+        i64::from(start1.0),
+        i64::from(start1.1),
+        i64::from(end1.0),
+        i64::from(end1.1),
+        i64::from(start2.0),
+        i64::from(start2.1),
+        i64::from(end2.0),
+        i64::from(end2.1),
+    ];
+
+    let denom = (x2 - x1) * (y4 - y3) - (y2 - y1) * (x4 - x3);
     if denom == 0 {
         return None;
     }
 
-    let numer =
-        (start1.1 - start2.1) * (end2.0 - start2.0) - (start1.0 - start2.0) * (end2.1 - start2.1);
+    let numer = (y1 - y3) * (x4 - x3) - (x1 - x3) * (y4 - y3);
     let r = numer / denom;
 
-    let numer2 =
-        (start1.1 - start2.1) * (end1.0 - start1.0) - (start1.0 - start2.0) * (end1.1 - start1.1);
+    let numer2 = (y1 - y3) * (x2 - x1) - (x1 - x3) * (y2 - y1);
     let s = numer2 / denom;
 
     if (0..=1).contains(&r) && (0..=1).contains(&s) {
-        Some((
-            start1.0 + r * (end1.0 - start1.0),
-            start1.1 + r * (end1.1 - start1.1),
-        ))
+        // `r` is 0 or 1 here, so both points are on the segment between two
+        // `i32` endpoints; narrow with a saturating cast for the arithmetic's
+        // sake, never because the values need clamping.
+        Some(((x1 + r * (x2 - x1)) as i32, (y1 + r * (y2 - y1)) as i32))
     } else {
         None
     }
@@ -600,6 +648,66 @@ mod tests {
         let layout = Layout::default();
         let zones = MonitorZones::build(800, 600, Some(&layout));
         assert_eq!(zones.areas, vec![Rect::new(0, 0, 800, 600)]);
+    }
+
+    /// A line at the coordinate extreme used to take the zone finder down:
+    /// `fix_points` computed `value + TOLERANCE` in `i32` (a debug panic and a
+    /// release wrap), and `find_line_intersection` multiplied `i32`
+    /// differences into an overflow. Both run in `i64` now; this only has to
+    /// not panic and still produce a sane area.
+    #[test]
+    fn a_layout_at_the_coordinate_extreme_does_not_overflow() {
+        let layout = Layout {
+            size: crate::geometry::Size::new(100.0, 100.0),
+            layout_lines: vec![
+                crate::settings::LayoutLine {
+                    point: crate::geometry::Point::new(i32::MAX as f32, 0.0),
+                    size: crate::geometry::Size::new(0.0, i32::MAX as f32),
+                    split_direction: SplitDirection::Vertical,
+                },
+                crate::settings::LayoutLine {
+                    point: crate::geometry::Point::new(i32::MIN as f32, 0.0),
+                    size: crate::geometry::Size::new(i32::MAX as f32, 0.0),
+                    split_direction: SplitDirection::Horizontal,
+                },
+            ],
+            layout_overlays: vec![crate::settings::LayoutOverlay {
+                point: crate::geometry::Point::new(i32::MAX as f32, i32::MIN as f32),
+                size: crate::geometry::Size::new(i32::MAX as f32, i32::MAX as f32),
+                mini_overlay: None,
+            }],
+            area_padding: i32::MAX as f64,
+            ..Layout::default()
+        };
+
+        let zones = MonitorZones::build(1920, 1080, Some(&layout));
+        // Whatever it computes, it must still be a rectangle inside (or at
+        // least representable at) the screen, never a wrapped one.
+        for area in &zones.areas {
+            assert!(!area.is_empty());
+            assert!(area.left <= area.right && area.top <= area.bottom);
+        }
+    }
+
+    /// `TOLERANCE` sits on both sides of the comparison in `fix_points`; the
+    /// i64 form must not overflow at the bound.
+    #[test]
+    fn the_tolerance_does_not_overflow_at_the_bounds() {
+        let segments = [
+            Segment {
+                a: (i32::MAX, 0),
+                b: (i32::MAX, i32::MAX),
+                orientation: SplitDirection::Vertical,
+            },
+            Segment {
+                a: (i32::MIN, i32::MIN),
+                b: (i32::MAX, i32::MIN),
+                orientation: SplitDirection::Horizontal,
+            },
+        ];
+        // Only the absence of a panic matters: the shapes are degenerate, the
+        // arithmetic is not.
+        let _ = find_rectangles(1920, 1080, &segments);
     }
 
     #[test]

@@ -22,6 +22,7 @@ use crate::hooks::{
     Hooks, Runtime, WM_APP_CANCEL, WM_APP_DISPLAY_CHANGED, WM_APP_DRAG_END, WM_APP_DRAG_START,
     WM_APP_MOUSE_MOVE, WM_APP_SHUTDOWN,
 };
+use crate::identity::WindowIdentity;
 use crate::log;
 use crate::overlay::Overlay;
 use crate::settings::{
@@ -63,6 +64,10 @@ struct PendingMove {
     window: HWND,
     rect: Rect,
     repeat: bool,
+    /// What the window called itself when the drop was committed. The handle
+    /// waits one timer tick before `SetWindowPos`, and Windows reuses handles,
+    /// so the placement re-reads this pair before moving anything.
+    identity: WindowIdentity,
 }
 
 #[derive(Default)]
@@ -445,6 +450,19 @@ impl Engine {
             return;
         }
 
+        // Read the identity here, at the drop, not at drag detection: the guard
+        // only has to cover the timer gap before the placement, and a window
+        // whose title changes during a long drag (a page that finished loading)
+        // must not lose its snap to a comparison against an old title.
+        if !win32::is_window(active.hwnd) {
+            log::line(&format!(
+                "dropping the move for window {:#x}: it was closed during the drag",
+                active.hwnd.0 as usize,
+            ));
+            return;
+        }
+        let identity = win32::window_identity(active.hwnd);
+
         let mut rect = target.rect;
         if let Some(with_margin) = win32::extended_frame_bounds(active.hwnd)
             && !with_margin.is_empty()
@@ -475,21 +493,23 @@ impl Engine {
         ));
 
         if was_left {
-            self.schedule_move(active.hwnd, rect, repeat);
+            self.schedule_move(active.hwnd, rect, repeat, identity);
         } else {
             Self::perform_move(PendingMove {
                 window: active.hwnd,
                 rect,
                 repeat,
+                identity,
             });
         }
     }
 
-    fn schedule_move(&mut self, window: HWND, rect: Rect, repeat: bool) {
+    fn schedule_move(&mut self, window: HWND, rect: Rect, repeat: bool, identity: WindowIdentity) {
         self.pending_move = Some(PendingMove {
             window,
             rect,
             repeat,
+            identity,
         });
 
         // SAFETY: `self.hwnd` is the engine window this engine belongs to and
@@ -591,10 +611,31 @@ impl Engine {
     /// monitor with a different DPI: Windows scales the first request from the
     /// old DPI, so it has to be repeated for the target rect to land. Both
     /// attempts are logged because either can be the one that fails.
+    ///
+    /// The handle was captured at drag detection and may sit in `PendingMove`
+    /// for a timer tick; Windows recycles handles, so it is only usable after
+    /// `window_still_matches` has confirmed it is the same window.
     fn perform_move(pending: PendingMove) {
+        if !Self::window_still_matches(pending.window, &pending.identity) {
+            log::line(&format!(
+                "dropping the pending move for window {:#x}: it was closed or replaced before the placement",
+                pending.window.0 as usize,
+            ));
+            return;
+        }
+
         let rect = pending.rect;
         let attempts = if pending.repeat { 2 } else { 1 };
         for attempt in 1..=attempts {
+            // A repeat is ~0 ms apart, but the first attempt may still have
+            // taken long enough for the window to close.
+            if attempt > 1 && !Self::window_still_matches(pending.window, &pending.identity) {
+                log::line(&format!(
+                    "stopped the DPI repeat for window {:#x}: it was closed or replaced (attempt {attempt} of {attempts})",
+                    pending.window.0 as usize,
+                ));
+                break;
+            }
             match win32::move_window(pending.window, rect) {
                 Ok(()) => log::line(&format!(
                     "moved window {:#x} to {}x{} at ({}, {}) (attempt {attempt} of {attempts})",
@@ -618,6 +659,15 @@ impl Engine {
                 }
             }
         }
+    }
+
+    /// Whether `window` is still the live window the drag started on.
+    ///
+    /// IsWindow first: a destroyed handle is not merely a different window,
+    /// and reading its class or title is undefined. Then the identity, which
+    /// catches a handle that was recycled for an unrelated window.
+    fn window_still_matches(window: HWND, identity: &WindowIdentity) -> bool {
+        win32::is_window(window) && identity.still_matches(&win32::window_identity(window))
     }
 
     fn cancel(&mut self) {

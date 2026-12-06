@@ -197,6 +197,11 @@ pub fn run(cli: Cli) -> Result<()> {
             drop(Box::from_raw(stored));
         }
 
+        // Clear the published handle *before* the window is destroyed, not
+        // after: `console_ctrl` and the parent watcher post to whatever value
+        // is in here, and a pointer published during the gap would target a
+        // handle Windows has already handed to another window.
+        ENGINE_WINDOW.store(0, Ordering::Release);
         win32::destroy_window(engine_window);
         if let Ok(module) = win32::module_handle() {
             let _ = UnregisterClassW(engine_class, Some(module));
@@ -204,7 +209,6 @@ pub fn run(cli: Cli) -> Result<()> {
         }
     }
 
-    ENGINE_WINDOW.store(0, Ordering::Release);
     log::line("snapit stopped");
     Ok(())
 }

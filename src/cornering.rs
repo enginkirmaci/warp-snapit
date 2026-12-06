@@ -5,10 +5,19 @@
 //! worker that waits 100 ms (windows often appear before their final size) and
 //! then applies DWM's `DWMWCP_DONOTROUND`, deduplicating for 30 seconds like
 //! the .NET `WindowEventService`.
+//!
+//! The queue between the two is bounded. A callback that is handed windows
+//! faster than the worker drains them — one per show, and every window a
+//! show/hide loop re-shows — must not grow the heap without bound, so a full
+//! queue drops the *new* handle and counts it; the handle that was already
+//! queued is as good as the one arriving now. The worker also keeps the wait
+//! as a timestamp rather than a `thread::sleep` per item: a burst of handles
+//! then coalesces into one wait, and the handles that arrived during it are
+//! handled in the same pass.
 
 use std::collections::HashMap;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -23,7 +32,22 @@ use crate::log;
 use crate::settings::{self, ExcludedApplication};
 use crate::win32;
 
-static EVENT_SENDER: OnceLock<mpsc::Sender<isize>> = OnceLock::new();
+/// How many handles may wait between the callback and the worker. Showing 24
+/// windows in one burst is far past anything a desktop produces (a session
+/// start is the worst case), and the worker drains the queue every 100 ms.
+const QUEUE_DEPTH: usize = 24;
+
+/// How long a shown window is given to settle before its corners are touched:
+/// windows often appear before their final size.
+const SETTLE: Duration = Duration::from_millis(100);
+
+/// The shortest gap between two "dropped N events" log lines.
+const DROP_REPORT_INTERVAL: Duration = Duration::from_secs(5);
+
+/// Handles the callback had to drop because the queue was full, for the log.
+static DROPPED: AtomicU64 = AtomicU64::new(0);
+
+static EVENT_SENDER: OnceLock<mpsc::SyncSender<isize>> = OnceLock::new();
 
 pub struct Cornering {
     hook: HWINEVENTHOOK,
@@ -33,7 +57,7 @@ pub struct Cornering {
 
 impl Cornering {
     pub fn start(excluded: Vec<ExcludedApplication>) -> Option<Self> {
-        let (sender, receiver) = mpsc::channel();
+        let (sender, receiver) = mpsc::sync_channel(QUEUE_DEPTH);
         if EVENT_SENDER.set(sender).is_err() {
             return None;
         }
@@ -62,9 +86,7 @@ impl Cornering {
         if hook.0.is_null() {
             log::line("SetWinEventHook failed; window cornering disabled");
             stop.store(true, Ordering::Release);
-            if let Some(sender) = EVENT_SENDER.get() {
-                let _ = sender.send(0);
-            }
+            wake_worker();
             let _ = thread.join();
             return None;
         }
@@ -78,6 +100,14 @@ impl Cornering {
     }
 }
 
+/// Tells the worker to look at `stop` / drain. `try_send`: the worker may be
+/// mid-item on shutdown, and this must not block the hook thread.
+fn wake_worker() {
+    if let Some(sender) = EVENT_SENDER.get() {
+        let _ = sender.try_send(0);
+    }
+}
+
 impl Drop for Cornering {
     fn drop(&mut self) {
         // SAFETY: `self.hook` is the hook SetWinEventHook returned, unhooked
@@ -86,9 +116,7 @@ impl Drop for Cornering {
             let _ = UnhookWinEvent(self.hook);
         }
         self.stop.store(true, Ordering::Release);
-        if let Some(sender) = EVENT_SENDER.get() {
-            let _ = sender.send(0);
-        }
+        wake_worker();
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
@@ -113,8 +141,13 @@ unsafe extern "system" fn win_event_proc(
         return;
     }
 
-    if let Some(sender) = EVENT_SENDER.get() {
-        let _ = sender.send(hwnd.0 as isize);
+    if let Some(sender) = EVENT_SENDER.get()
+        && sender.try_send(hwnd.0 as isize).is_err()
+    {
+        // Full queue: dropping the newest handle is right. It is one more
+        // window to de-round, and the worker is already behind; blocking here
+        // would stall the message loop that dispatches every later event.
+        DROPPED.fetch_add(1, Ordering::Relaxed);
     }
 }
 
@@ -124,18 +157,68 @@ fn worker(
     excluded: Vec<ExcludedApplication>,
 ) {
     let mut seen: HashMap<isize, Instant> = HashMap::new();
+    // The handle waiting out the settle delay, if any. One slot, so a burst
+    // does not stack sleeps: the newest handle replaces it.
+    let mut pending: Option<isize> = None;
+    let mut settle_at: Option<Instant> = None;
+    let mut reported_drops = 0u64;
+    let mut last_drop_report = Instant::now();
 
-    while !stop.load(Ordering::Acquire) {
-        let raw = match receiver.recv_timeout(Duration::from_millis(250)) {
-            Ok(raw) => raw,
-            Err(mpsc::RecvTimeoutError::Timeout) => continue,
-            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+    loop {
+        if stop.load(Ordering::Acquire) {
+            break;
+        }
+
+        // Wait for the next handle, or only until the settle delay expires.
+        let now = Instant::now();
+        let timeout = match settle_at {
+            Some(at) if at > now => at - now,
+            Some(_) => Duration::from_millis(0),
+            None => Duration::from_millis(250),
         };
 
-        // A zero handle is the wake-up sentinel used during shutdown.
-        if raw == 0 {
+        match receiver.recv_timeout(timeout) {
+            Ok(raw) => {
+                // A zero handle is the wake-up sentinel used during shutdown.
+                if raw != 0 {
+                    if pending.is_some() {
+                        // The previous handle has not settled yet: keep the
+                        // newest, drop the stale one rather than queue a
+                        // second sleep behind it.
+                        DROPPED.fetch_add(1, Ordering::Relaxed);
+                    }
+                    pending = Some(raw);
+                    // Never push the deadline out: a window that keeps showing
+                    // must not starve the ones already waiting behind it, so
+                    // the burst is handled at the first deadline with the
+                    // newest handle in the slot.
+                    settle_at.get_or_insert_with(|| Instant::now() + SETTLE);
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+
+        // Report a run of drops at most once every few seconds: the log is a
+        // field diagnostic, and a sustained overload would otherwise write a
+        // line per window shown.
+        let dropped = DROPPED.load(Ordering::Relaxed);
+        if dropped != reported_drops && last_drop_report.elapsed() >= DROP_REPORT_INTERVAL {
+            log::line(&format!(
+                "window cornering dropped {dropped} event(s); the worker is behind"
+            ));
+            reported_drops = dropped;
+            last_drop_report = Instant::now();
+        }
+
+        let Some(raw) = pending else {
+            continue;
+        };
+        if settle_at.is_some_and(|at| at > Instant::now()) {
             continue;
         }
+        pending = None;
+        settle_at = None;
 
         let now = Instant::now();
         seen.retain(|_, seen_at| now.duration_since(*seen_at) < Duration::from_secs(30));
@@ -144,10 +227,8 @@ fn worker(
         }
         seen.insert(raw, now);
 
-        thread::sleep(Duration::from_millis(100));
-
         let hwnd = HWND(raw as *mut c_void);
-        if !win32::is_window_visible(hwnd) {
+        if !win32::is_window(hwnd) || !win32::is_window_visible(hwnd) {
             continue;
         }
 

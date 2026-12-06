@@ -11,6 +11,7 @@
 pub mod cli;
 pub mod config;
 pub mod geometry;
+pub mod identity;
 pub mod log;
 pub mod render;
 pub mod settings;
