@@ -1,10 +1,10 @@
 //! SnapIt settings and layout files.
 //!
-//! The native files are versioned snake_case. The importer still accepts the
-//! old .NET shape (`%USERPROFILE%\.warp\snapit\Settings.json`) with its
-//! quirks: numbers may be strings, points/sizes are `"x,y"` strings, colours
-//! are `"#AARRGGBB"`, and `AreaPadding`/`BorderThickness` may be a number or a
-//! `Thickness`-style string.
+//! The files are versioned snake_case (`schema_version` 1). The parser accepts
+//! the schema's value forms: numbers may be strings, points/sizes are `"x,y"`
+//! strings, colours are `"#AARRGGBB"`, and `area_padding`/`border_thickness`
+//! may be a number or a `Thickness`-style string. A document at another schema
+//! version is not read and not rewritten.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -633,47 +633,29 @@ pub struct ExcludedApplicationSettings {
     pub applications: Vec<ExcludedApplication>,
 }
 
-// ---------------------------------------------------------------------------
-// Retired keys
-// ---------------------------------------------------------------------------
-
-/// The keys the native schema has retired: the .NET fields this port never
-/// read (its version marker, the keyboard toggle, the main-window and app-theme
-/// switches, the six shortcuts, the update-check flags) and the two native
-/// fields dropped along with them. A file that still carries one loads; it is
-/// not written back.
-const RETIRED_KEYS: &[&str] = &[
-    "version",
-    "enable_keyboard",
-    "show_main_window",
-    "app_theme",
-    "move_up_shortcut",
-    "move_down_shortcut",
-    "move_left_shortcut",
-    "move_right_shortcut",
-    "cycle_layouts_shortcut",
-    "start_stop_shortcut",
-    "is_version3000_message_shown",
-    "check_for_new_version",
-    "run_as_admin",
-    "mouse_hover_animation",
-    // `ExcludedApplication`'s .NET field; this port filters on the mouse only
-    "keyboard",
-];
-
-/// Keys whose values are user data, so the strip pass leaves them alone.
-const OPAQUE_KEYS: &[&str] = &["screens_layouts"];
-
-/// Reads a versioned document held in memory the way a store reads a file: the
-/// version marker and the retired keys are dropped before the strict struct
+/// Reads a current versioned document held in memory the way a store reads a
+/// file: the version marker is checked and dropped before the strict struct
 /// sees it. The probes pin the shipped fixtures through this, where no store
 /// path is in play.
 #[cfg(test)]
 pub(crate) fn parse_native<T: de::DeserializeOwned>(text: &str) -> Option<T> {
-    let mut value: serde_json::Value = serde_json::from_str(config::strip_bom(text)).ok()?;
-    value.as_object_mut()?.remove(config::VERSION_KEY);
-    config::strip_keys(&mut value, RETIRED_KEYS, OPAQUE_KEYS);
+    let mut value: serde_json::Value = serde_json::from_str(text).ok()?;
+    let object = value.as_object_mut()?;
+    let version = object.remove(config::VERSION_KEY)?.as_u64()?;
+    if version != u64::from(config::CURRENT_VERSION) {
+        return None;
+    }
     serde_json::from_value(value).ok()
+}
+
+/// Whether a load error means the document predates the current schema (or is
+/// not a JSON object at all). Such a file is unsupported: callers fall back to
+/// defaults, log internally, and leave the file untouched.
+fn is_unsupported_document(err: &config::Error) -> bool {
+    matches!(
+        err,
+        config::Error::Unversioned | config::Error::Older { .. } | config::Error::NotAnObject
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -703,20 +685,14 @@ pub fn snapit_root() -> PathBuf {
 /// Windows hands out names in whatever case the file was created with, and a
 /// user renaming a layout in Explorer can end up with `LAYOUT.JSON`. The
 /// extension check used to demand the exact lowercase spelling, so such a file
-/// was skipped without a word — not imported, not listed, not loaded. The
-/// platform is case-insensitive there, so the check is too.
+/// was skipped without a word: not listed, not loaded. The platform is
+/// case-insensitive there, so the check is too.
 fn is_json_file(path: &Path) -> bool {
     path.extension()
         .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
 }
 
-/// `%USERPROFILE%\.devtools\snapit` — the pre-suite folder the .NET companion
-/// kept `Settings.json` and the layouts in.
-fn legacy_snapit_dir() -> PathBuf {
-    home_dir().join(".devtools").join("snapit")
-}
-
-/// The native files this build writes.
+/// The settings file this build reads and writes.
 pub fn settings_file() -> PathBuf {
     snapit_root().join("settings.json")
 }
@@ -729,51 +705,6 @@ pub fn layouts_dir() -> PathBuf {
     snapit_root().join("layouts")
 }
 
-/// The .NET-shaped files an upgrade imports once.
-fn legacy_settings_file() -> PathBuf {
-    snapit_root().join("Settings.json")
-}
-
-fn legacy_excluded_applications_file() -> PathBuf {
-    snapit_root().join("ExcludedApplicationSettings.json")
-}
-
-/// True only when both paths canonicalise to the same existing file.
-///
-/// The comparison must be positive: comparing `Option`s let two *failed*
-/// canonicalisations read as one file (`None == None`), so a locked or
-/// vanished pair looked like a collision. `retire_legacy` would then keep a
-/// genuine legacy file forever, and the import path would believe two distinct
-/// files were the same. A pair that cannot be canonicalised is "not known to
-/// be one file", which is the answer both callers need.
-fn same_file(left: &Path, right: &Path) -> bool {
-    matches!(
-        (fs::canonicalize(left), fs::canonicalize(right)),
-        (Ok(a), Ok(b)) if a == b
-    )
-}
-
-/// True only when `legacy` is *known* to be a different file from `current`.
-///
-/// The two callers read the legacy file instead of the current one, so an
-/// unprovable comparison must not choose it: a `current` file that exists but
-/// cannot be canonicalised (locked, permission denied) is read itself rather
-/// than shop the import a possibly-unrelated `legacy` path.
-fn legacy_is_separate(legacy: &Path, current: &Path) -> bool {
-    legacy.exists() && current.exists() && !same_file(legacy, current)
-}
-
-fn retire_legacy(legacy: &Path, current: &Path) {
-    // Deleting needs positive proof that the two are different: on Windows
-    // `Settings.json` and `settings.json` are one file, and a pair we cannot
-    // canonicalise could be exactly that pair. Leaving an unprovable legacy
-    // file behind costs one import attempt; deleting the wrong one costs the
-    // user's settings.
-    if legacy_is_separate(legacy, current) {
-        let _ = fs::remove_file(legacy);
-    }
-}
-
 /// `<exe dir>\settings\snapit` — shipped defaults used to seed the user folder.
 pub fn install_defaults_dir() -> PathBuf {
     std::env::current_exe()
@@ -782,89 +713,6 @@ pub fn install_defaults_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
         .join("settings")
         .join("snapit")
-}
-
-/// Moves the pre-suite `~/.devtools/snapit` folder into the shared
-/// `~/.warp/snapit` one, the way `warpui_kit_platform::paths::adopt_legacy_dir`
-/// does: a missing target renames the whole folder, an existing one moves its
-/// children over — the new layout wins a file collision, a folder collision
-/// keeps both sides — and a missing legacy folder is a no-op, so this runs on
-/// every start. It runs before the seed: a seeded `settings.json` would block
-/// Warp Station's own `.devtools` merge and strand the old files.
-fn adopt_legacy_snapit() {
-    adopt_legacy_dir(&legacy_snapit_dir(), &snapit_root());
-}
-
-/// The testable body of [`adopt_legacy_snapit`].
-fn adopt_legacy_dir(legacy: &Path, target: &Path) {
-    if !legacy.is_dir() || legacy == target {
-        return;
-    }
-    if !target.exists() {
-        // the suite root may not exist yet on a machine whose only SnapIt
-        // data is the pre-suite folder; rename needs the parent in place
-        if let Some(parent) = target.parent()
-            && let Err(err) = fs::create_dir_all(parent)
-        {
-            log::line(&format!("could not create {}: {err}", parent.display()));
-            return;
-        }
-        match fs::rename(legacy, target) {
-            Ok(()) => log::line(&format!(
-                "moved the pre-suite SnapIt folder {} to {}",
-                legacy.display(),
-                target.display()
-            )),
-            Err(err) => log::line(&format!(
-                "could not move the pre-suite SnapIt folder {}: {err}",
-                legacy.display()
-            )),
-        }
-        return;
-    }
-    let Ok(entries) = fs::read_dir(legacy) else {
-        return;
-    };
-    let mut moved = 0usize;
-    let mut kept = false;
-    for entry in entries.flatten() {
-        let source = entry.path();
-        let destination = target.join(entry.file_name());
-        if destination.exists() {
-            if source.is_dir() {
-                // a folder collision could hold live layouts — keep both
-                // sides for a manual pass instead of deleting either
-                log::line(&format!(
-                    "keeping the pre-suite {}: {} already exists",
-                    source.display(),
-                    destination.display()
-                ));
-                kept = true;
-                continue;
-            }
-            // the new layout wins: the pre-suite copy is superseded
-            let _ = fs::remove_file(&source);
-            continue;
-        }
-        match fs::rename(&source, &destination) {
-            Ok(()) => moved += 1,
-            Err(err) => log::line(&format!(
-                "could not move the pre-suite {}: {err}",
-                source.display()
-            )),
-        }
-    }
-    if moved > 0 {
-        log::line(&format!(
-            "moved {moved} pre-suite item(s) into {}",
-            target.display()
-        ));
-    }
-    if !kept {
-        // remove_dir only succeeds once the folder is empty: a leftover keeps
-        // the legacy folder for the next start
-        let _ = fs::remove_dir(legacy);
-    }
 }
 
 fn copy_missing(source: &Path, destination: &Path) {
@@ -906,16 +754,6 @@ pub fn seed_from_install_defaults() {
             if is_json_file(&path)
                 && let Some(name) = path.file_name()
             {
-                // A .NET file is the user's real settings; the importer must
-                // see it instead of a freshly seeded native default.
-                let legacy = match name.to_str() {
-                    Some("settings.json") => Some(legacy_settings_file()),
-                    Some("excluded_applications.json") => Some(legacy_excluded_applications_file()),
-                    _ => None,
-                };
-                if legacy.is_some_and(|path| path.exists()) {
-                    continue;
-                }
                 copy_missing(&path, &snapit_root().join(name));
             }
         }
@@ -934,104 +772,16 @@ pub fn seed_from_install_defaults() {
     }
 }
 
-fn read_legacy_value(path: &Path) -> Option<serde_json::Value> {
-    let text = fs::read_to_string(path).ok()?;
-    serde_json::from_str(config::strip_bom(&text)).ok()
-}
-
-/// `settings.json`'s store: the retired keys are stripped before the strict
-/// structs see the document.
 fn settings_store(path: PathBuf) -> config::Store<Settings> {
     config::Store::new(path)
-        .retired(RETIRED_KEYS)
-        .opaque(OPAQUE_KEYS)
 }
 
 fn excluded_store(path: PathBuf) -> config::Store<ExcludedApplicationSettings> {
-    config::Store::new(path).retired(RETIRED_KEYS)
+    config::Store::new(path)
 }
 
 fn layout_store(path: PathBuf) -> config::Store<Layout> {
-    config::Store::new(path).retired(RETIRED_KEYS)
-}
-
-fn import_settings(path: &Path) -> Option<Settings> {
-    let mut value = read_legacy_value(path)?;
-    config::rename_keys(&mut value, &["screens_layouts"]).ok()?;
-    config::move_key(&mut value, "deactived_screens", "deactivated_screens");
-    config::map_value(
-        &mut value,
-        "mouse_button",
-        &[
-            ("Left", "left"),
-            ("Right", "right"),
-            ("Middle", "middle"),
-            ("XButton1", "x_button1"),
-            ("XButton2", "x_button2"),
-        ],
-    );
-    config::map_value(
-        &mut value,
-        "hold_key",
-        &[
-            ("Control", "control"),
-            ("Alt", "alt"),
-            ("Shift", "shift"),
-            ("Win", "win"),
-        ],
-    );
-    config::map_value(
-        &mut value,
-        "hold_key_behaviour",
-        &[
-            ("HoldToEnable", "hold_to_enable"),
-            ("HoldToDisable", "hold_to_disable"),
-        ],
-    );
-    config::strip_keys(&mut value, RETIRED_KEYS, OPAQUE_KEYS);
-    serde_json::from_value(value).ok()
-}
-
-fn import_excluded(path: &Path) -> Option<ExcludedApplicationSettings> {
-    let mut value = read_legacy_value(path)?;
-    config::rename_keys(&mut value, &[]).ok()?;
-    if let Some(applications) = value
-        .get_mut("applications")
-        .and_then(serde_json::Value::as_array_mut)
-    {
-        for application in applications {
-            config::map_value(
-                application,
-                "match_rule",
-                &[
-                    ("Contains", "contains"),
-                    ("Exact", "exact"),
-                    ("Wildcard", "wildcard"),
-                ],
-            );
-        }
-    }
-    config::strip_keys(&mut value, RETIRED_KEYS, &[]);
-    serde_json::from_value(value).ok()
-}
-
-fn import_layout(path: &Path) -> Option<Layout> {
-    let mut value = read_legacy_value(path)?;
-    config::rename_keys(&mut value, &[]).ok()?;
-    if let Some(lines) = value
-        .get_mut("layout_lines")
-        .and_then(serde_json::Value::as_array_mut)
-    {
-        for line in lines {
-            config::map_value(
-                line,
-                "split_direction",
-                &[("Vertical", "vertical"), ("Horizontal", "horizontal")],
-            );
-        }
-    }
-    config::strip_keys(&mut value, RETIRED_KEYS, &[]);
-    serde_json::from_value(value).ok()
+    config::Store::new(path)
 }
 
 /// Replace `path` with `contents` atomically: a uniquely named temp file next
@@ -1140,8 +890,7 @@ fn replace_file(tmp: &Path, path: &Path) -> std::io::Result<()> {
     }
 }
 
-/// Reads `settings.json`; an old `Settings.json` is imported once, then
-/// retired. A missing file gets the defaults written.
+/// Reads `settings.json`; a missing file gets the defaults written.
 pub fn load_settings() -> Settings {
     load_settings_into(&mut Vec::new(), false)
 }
@@ -1153,41 +902,18 @@ pub fn load_settings() -> Settings {
 /// owner who cannot see why every setting "reset" needs the exact file and the
 /// exact key serde refused.
 fn load_settings_into(problems: &mut Vec<String>, read_only: bool) -> Settings {
-    load_settings_paths(settings_file(), legacy_settings_file(), problems, read_only)
+    load_settings_paths(settings_file(), problems, read_only)
 }
 
 /// [`load_settings_into`] with the paths passed in, so a probe can drive the
 /// failure path without touching the real `%USERPROFILE%\.warp\snapit`.
 ///
-/// `read_only` skips every write this function would otherwise make (the
-/// first-run seed, the one-time import rewrite, retiring the legacy file): the
-/// `--dump-zones` diagnostic must not change the state it describes.
-fn load_settings_paths(
-    path: PathBuf,
-    legacy: PathBuf,
-    problems: &mut Vec<String>,
-    read_only: bool,
-) -> Settings {
+/// `read_only` skips the first-run seed: the `--dump-zones` diagnostic must not
+/// change the state it describes.
+fn load_settings_paths(path: PathBuf, problems: &mut Vec<String>, read_only: bool) -> Settings {
     let store = settings_store(path.clone());
 
     if !path.exists() {
-        if legacy.exists() {
-            if let Some(settings) = import_settings(&legacy) {
-                if read_only {
-                    return settings;
-                }
-                if store.save(&settings).is_ok() {
-                    retire_legacy(&legacy, &path);
-                    return settings;
-                }
-            }
-            fall_back(
-                problems,
-                &legacy,
-                "the old settings file could not be imported; the built-in defaults apply",
-            );
-            return Settings::default();
-        }
         let settings = Settings::default();
         if !read_only {
             let _ = store.save(&settings);
@@ -1197,27 +923,12 @@ fn load_settings_paths(
 
     match store.load() {
         Ok(settings) => settings,
-        Err(err) if err.needs_import() => {
-            let source = if legacy_is_separate(&legacy, &path) {
-                legacy.clone()
-            } else {
-                path.clone()
-            };
-            let Some(settings) = import_settings(&source) else {
-                fall_back(
-                    problems,
-                    &source,
-                    "the settings file could not be imported; the built-in defaults apply",
-                );
-                return Settings::default();
-            };
-            if read_only {
-                return settings;
-            }
-            if store.save(&settings).is_ok() {
-                retire_legacy(&legacy, &path);
-            }
-            settings
+        Err(err) if is_unsupported_document(&err) => {
+            log::line(&format!(
+                "ignoring {}: {err}; using the built-in defaults",
+                path.display()
+            ));
+            Settings::default()
         }
         Err(err) => {
             fall_back(
@@ -1243,62 +954,40 @@ pub fn load_excluded_applications() -> Vec<ExcludedApplication> {
     load_excluded_applications_into(false)
 }
 
-/// The body of [`load_excluded_applications`]; `read_only` skips the seed, the
-/// import rewrite and the legacy retire, for `--dump-zones`.
+/// The body of [`load_excluded_applications`]; `read_only` skips the seed, for
+/// `--dump-zones`.
 fn load_excluded_applications_into(read_only: bool) -> Vec<ExcludedApplication> {
-    let path = excluded_applications_file();
-    let legacy = legacy_excluded_applications_file();
+    load_excluded_applications_in(excluded_applications_file(), read_only)
+}
+
+/// [`load_excluded_applications_into`] with the path passed in, so a probe can
+/// drive the old-document and seed paths without touching
+/// `%USERPROFILE%\.warp\snapit`.
+fn load_excluded_applications_in(path: PathBuf, read_only: bool) -> Vec<ExcludedApplication> {
     let store = excluded_store(path.clone());
 
-    if !path.exists() {
-        if legacy.exists() {
-            match import_excluded(&legacy) {
-                Some(settings) if read_only => {
-                    return with_program_manager(settings.applications);
-                }
-                Some(settings) if store.save(&settings).is_ok() => {
-                    retire_legacy(&legacy, &path);
-                }
-                _ => log::line(&format!(
-                    "could not import {}; keeping it for a manual pass",
-                    legacy.display()
-                )),
-            }
-        } else if !read_only {
+    let applications = if !path.exists() {
+        if !read_only {
             let _ = store.save(&ExcludedApplicationSettings::default());
         }
+        Vec::new()
     } else {
         match store.load() {
-            Ok(_) => {}
-            Err(err) if err.needs_import() => {
-                let source = if legacy_is_separate(&legacy, &path) {
-                    legacy.clone()
-                } else {
-                    path.clone()
-                };
-                match import_excluded(&source) {
-                    Some(settings) if read_only => {
-                        return with_program_manager(settings.applications);
-                    }
-                    Some(settings) => {
-                        if store.save(&settings).is_ok() {
-                            retire_legacy(&legacy, &path);
-                        }
-                    }
-                    None => log::line(&format!(
-                        "could not import {}; keeping it for a manual pass",
-                        source.display()
-                    )),
-                }
+            Ok(settings) => settings.applications,
+            Err(err) if is_unsupported_document(&err) => {
+                log::line(&format!(
+                    "ignoring {}: {err}; using the empty exclusion list",
+                    path.display()
+                ));
+                Vec::new()
             }
-            Err(err) => log::line(&format!("could not read {}: {err}", path.display())),
+            Err(err) => {
+                log::line(&format!("could not read {}: {err}", path.display()));
+                Vec::new()
+            }
         }
-    }
+    };
 
-    let applications = store
-        .load()
-        .map(|settings| settings.applications)
-        .unwrap_or_default();
     with_program_manager(applications)
 }
 
@@ -1318,21 +1007,14 @@ fn with_program_manager(mut applications: Vec<ExcludedApplication>) -> Vec<Exclu
     applications
 }
 
-/// Loads every parseable `layouts/*.json`, sorted by name. An old
-/// PascalCase layout is imported in place and rewritten versioned.
+/// Loads every parseable `layouts/*.json`, sorted by name.
 pub fn load_layouts() -> Vec<Layout> {
-    load_layouts_into(false)
+    load_layouts_in(&layouts_dir())
 }
 
-/// The body of [`load_layouts`]; `read_only` skips rewriting an imported
-/// layout, for `--dump-zones`.
-fn load_layouts_into(read_only: bool) -> Vec<Layout> {
-    load_layouts_in(&layouts_dir(), read_only)
-}
-
-/// [`load_layouts_into`] with the folder passed in, so a test can drive the
-/// extension and import rules without touching `%USERPROFILE%\.warp\snapit`.
-fn load_layouts_in(folder: &Path, read_only: bool) -> Vec<Layout> {
+/// [`load_layouts`] with the folder passed in, so a test can drive the
+/// extension and load rules without touching `%USERPROFILE%\.warp\snapit`.
+fn load_layouts_in(folder: &Path) -> Vec<Layout> {
     let mut layouts = Vec::new();
 
     if let Ok(entries) = fs::read_dir(folder) {
@@ -1344,15 +1026,8 @@ fn load_layouts_in(folder: &Path, read_only: bool) -> Vec<Layout> {
             let store = layout_store(path.clone());
             match store.load() {
                 Ok(layout) => layouts.push(layout),
-                Err(err) if err.needs_import() => {
-                    let Some(layout) = import_layout(&path) else {
-                        log::line(&format!("could not import {}", path.display()));
-                        continue;
-                    };
-                    if !read_only {
-                        let _ = store.save(&layout);
-                    }
-                    layouts.push(layout);
+                Err(err) if is_unsupported_document(&err) => {
+                    log::line(&format!("ignoring {}: {err}", path.display()));
                 }
                 Err(err) => log::line(&format!("could not read {}: {err}", path.display())),
             }
@@ -1377,15 +1052,15 @@ pub struct Config {
 }
 
 impl Config {
-    /// Loads every settings file for a run: the pre-suite folder is adopted
-    /// and missing files are seeded, so the engine has a complete set.
+    /// Loads every settings file for a run: missing files are seeded, so the
+    /// engine has a complete set.
     pub fn load() -> Self {
         Self::collect(false)
     }
 
     /// The `--dump-zones` half of [`Config::load`]: it reads exactly the files
-    /// a run would read, but never adopts, seeds, imports or retires anything,
-    /// so the diagnostic leaves the tree it describes unchanged.
+    /// a run would read, but never seeds or writes anything, so the diagnostic
+    /// leaves the tree it describes unchanged.
     pub fn load_read_only() -> Self {
         Self::collect(true)
     }
@@ -1393,13 +1068,12 @@ impl Config {
     fn collect(read_only: bool) -> Self {
         let mut problems = Vec::new();
         if !read_only {
-            adopt_legacy_snapit();
             seed_from_install_defaults();
         }
         Self {
             settings: load_settings_into(&mut problems, read_only),
             excluded_applications: load_excluded_applications_into(read_only),
-            layouts: load_layouts_into(read_only),
+            layouts: load_layouts_in(&layouts_dir()),
             problems,
         }
     }
@@ -1485,12 +1159,11 @@ mod tests {
     /// The error text the loader reports for `text`: the field name and
     /// serde's reason.
     fn parse_error<T: de::DeserializeOwned + std::fmt::Debug>(text: &str) -> String {
-        let mut value: serde_json::Value = serde_json::from_str(config::strip_bom(text)).unwrap();
+        let mut value: serde_json::Value = serde_json::from_str(text).unwrap();
         value
             .as_object_mut()
             .expect("a document")
             .remove(config::VERSION_KEY);
-        config::strip_keys(&mut value, RETIRED_KEYS, OPAQUE_KEYS);
         serde_json::from_value::<T>(value)
             .expect_err("the document must be refused")
             .to_string()
@@ -1547,91 +1220,6 @@ mod tests {
         );
     }
 
-    /// The comparison must be a positive one. Two paths that both fail to
-    /// canonicalise used to compare equal through `Option` equality
-    /// (`None == None`), so a pair of *missing* files — or a locked one —
-    /// looked like the same file. `retire_legacy` then kept a genuine legacy
-    /// file forever, and the import path could read the wrong file.
-    #[test]
-    fn two_unreadable_paths_are_not_the_same_file() {
-        let missing = std::env::temp_dir().join(format!(
-            "snapit-missing-{}-{}",
-            std::process::id(),
-            thread_suffix(),
-        ));
-        let other = missing.with_extension("also-missing");
-        let _ = fs::remove_file(&missing);
-        let _ = fs::remove_file(&other);
-
-        assert!(
-            !same_file(&missing, &other),
-            "two canonicalisation failures are not one file"
-        );
-        assert!(
-            !same_file(&missing, &missing),
-            "even the same missing path is not provably one file"
-        );
-        assert!(!legacy_is_separate(&missing, &other), "neither exists");
-    }
-
-    /// `retire_legacy` only deletes when both paths canonicalise and differ.
-    /// An unprovable pair stays on disk: the cost of a stale file is one more
-    /// import attempt, the cost of deleting the just-written one is the user's
-    /// settings.
-    #[test]
-    fn an_unprovable_legacy_file_is_kept() {
-        let dir = std::env::temp_dir().join(format!(
-            "snapit-retire-{}-{}",
-            std::process::id(),
-            thread_suffix(),
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        let legacy = dir.join("OldSettings.json");
-        let current = dir.join("settings.json");
-        fs::write(&legacy, "{}").unwrap();
-
-        // `current` does not exist, so the pair cannot be proven distinct.
-        retire_legacy(&legacy, &current);
-        assert!(
-            legacy.exists(),
-            "a legacy file is not retired against a file that cannot be compared"
-        );
-
-        // Two genuinely different files: the legacy one goes.
-        fs::write(&current, "{}").unwrap();
-        retire_legacy(&legacy, &current);
-        assert!(!legacy.exists(), "a distinct legacy file is retired");
-        assert!(current.exists(), "the file just written survives");
-
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    /// The native name and the .NET name differ only by case, so on Windows
-    /// they are one file: `settings_file()` and `legacy_settings_file()` can
-    /// never be treated as two, and every fixture must use distinct names to
-    /// model a collision. `same_file` is the guard that makes the import path
-    /// safe — it refuses to retire the file it just read.
-    #[cfg(windows)]
-    #[test]
-    fn a_case_only_difference_names_one_file() {
-        let dir = std::env::temp_dir().join(format!("snapit-case-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        let dotnet = dir.join("Settings.json");
-        fs::write(&dotnet, "{}").unwrap();
-
-        assert!(
-            dir.join("settings.json").exists(),
-            "writing the .NET name created the native one"
-        );
-        assert!(
-            same_file(&dotnet, &dir.join("settings.json")),
-            "the guard the import path relies on must see one file here"
-        );
-        let _ = fs::remove_dir_all(&dir);
-    }
-
     #[test]
     fn parses_shipped_layout() {
         let text =
@@ -1652,7 +1240,7 @@ mod tests {
     ///
     /// Windows writes the name a file was created with, so a layout renamed
     /// in Explorer can be `LAYOUT.JSON`. The old exact-match check skipped it
-    /// silently: no import, no listing, no engine zone.
+    /// silently: no listing, no engine zone.
     #[test]
     fn a_json_extension_matches_regardless_of_case() {
         for name in ["layout.json", "layout.JSON", "layout.Json", "LAYOUT.JSON"] {
@@ -1683,7 +1271,7 @@ mod tests {
         // a non-JSON neighbour must stay out of the list
         fs::write(dir.join("notes.txt"), "not a layout").unwrap();
 
-        let layouts = load_layouts_in(&dir, true);
+        let layouts = load_layouts_in(&dir);
         assert_eq!(layouts.len(), 1, "the upper-case extension is loaded");
         assert_eq!(layouts[0].name, "3 Part Horizontal");
 
@@ -1718,8 +1306,8 @@ mod tests {
             );
         }
 
-        // A real number still loads, and the string form the .NET writer used
-        // still loads.
+        // A real number still loads, and the schema also accepts a numeric
+        // string.
         for value in ["20", "\"20\""] {
             let text = format!(r#"{{"schema_version":1,"mouse_drag_delay":{value}}}"#);
             let settings = parse_native::<Settings>(&text).expect("a finite delay loads");
@@ -1778,8 +1366,8 @@ mod tests {
         assert_eq!(layout.layout_lines[0].point.x, MAX_ABS_COORDINATE as f32);
     }
 
-    /// `number_from_value` is the public helper the importers reach for; it
-    /// takes the same bound.
+    /// `number_from_value` is the public helper the flexible field
+    /// deserializers reach for; it takes the same bound.
     #[test]
     fn number_from_value_refuses_non_finite() {
         for json in ["\"inf\"", "\"NaN\"", "\"1e40\""] {
@@ -2021,106 +1609,90 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// A pre-versioning, older or non-object document is unsupported: the
+    /// loader falls back to defaults, logs one internal line and leaves the
+    /// file exactly as it found it. It is not a user-facing problem report.
     #[test]
-    fn the_old_settings_file_imports_once() {
-        let dir = std::env::temp_dir().join(format!("snapit-import-{}", std::process::id()));
+    fn an_unsupported_settings_document_is_ignored_and_left_untouched() {
+        let dir = std::env::temp_dir().join(format!("snapit-unsupported-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("Settings.json");
-        fs::write(
-            &path,
-            r##"{
-                "EnableMouse": false,
-                "MouseButton": "XButton1",
-                "ScreensLayouts": {"\\\\.\\DISPLAY1": "guid"},
-                "DeactivedScreens": ["\\\\.\\DISPLAY2"],
-                "Version": "2.0",
-                "EnableKeyboard": true,
-                "ShowMainWindow": true,
-                "AppTheme": 1,
-                "MoveUpShortcut": "Ctrl + Alt + Up",
-                "CycleLayoutsShortcut": "Ctrl + Alt + C",
-                "IsVersion3000MessageShown": true,
-                "CheckForNewVersion": true,
-                "RunAsAdmin": true,
-                "MouseHoverAnimation": true,
-                "Theme": {"HighlightColor": "#C8000000", "BorderThickness": "1"}
-            }"##,
-        )
-        .unwrap();
+        let path = dir.join("settings.json");
 
-        // every .NET-only key above is retired: the import must still land
-        let settings = import_settings(&path).expect("imports");
-        assert!(!settings.enable_mouse);
-        assert_eq!(settings.mouse_button, MouseButton::XButton1);
-        assert_eq!(
-            settings.screens_layouts.get("\\\\.\\DISPLAY1"),
-            Some(&"guid".to_string())
-        );
-        assert_eq!(settings.deactivated_screens, vec!["\\\\.\\DISPLAY2"]);
-        assert_eq!(settings.theme.border_thickness, 1.0);
-
-        let json = serde_json::to_string(&settings).unwrap();
-        assert!(json.contains("\"deactivated_screens\""));
-        assert!(json.contains("\"x_button1\""));
-        assert!(!json.contains("DeactivedScreens"));
-        for retired in [
-            "version",
-            "enable_keyboard",
-            "run_as_admin",
-            "mouse_hover_animation",
+        for original in [
+            r#"{"enable_mouse": false}"#,
+            r#"{"schema_version": 0, "enable_mouse": false}"#,
+            r#"["not", "an", "object"]"#,
         ] {
+            fs::write(&path, original).unwrap();
+            let mut problems = Vec::new();
+            let settings = load_settings_paths(path.clone(), &mut problems, false);
+            assert_eq!(settings, Settings::default());
             assert!(
-                !json.contains(retired),
-                "{retired} is not written back: {json}"
+                problems.is_empty(),
+                "not reported to the user: {problems:?}"
+            );
+            assert_eq!(
+                fs::read_to_string(&path).unwrap(),
+                original,
+                "the unsupported document is not rewritten"
             );
         }
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// A layout at another schema version is skipped, left alone, and does not
+    /// enter the engine's layout list.
     #[test]
-    fn the_old_settings_file_imports_with_a_bom() {
-        let dir = std::env::temp_dir().join(format!("snapit-import-bom-{}", std::process::id()));
+    fn an_unsupported_layout_is_skipped_and_left_untouched() {
+        let dir = std::env::temp_dir().join(format!("snapit-layout-old-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("Settings.json");
-        // the .NET app wrote these with a BOM; the importer must still read it
-        fs::write(
-            &path,
-            "\u{feff}{\"EnableMouse\": false, \"MouseButton\": \"XButton2\"}",
-        )
-        .unwrap();
+        let path = dir.join("old.json");
+        let original = r#"{"Version": "2.0", "Name": "x", "Size": "100,100"}"#;
+        fs::write(&path, original).unwrap();
 
-        let settings = import_settings(&path).expect("imports a BOM-prefixed file");
-        assert!(!settings.enable_mouse);
-        assert_eq!(settings.mouse_button, MouseButton::XButton2);
+        assert!(load_layouts_in(&dir).is_empty());
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            original,
+            "the unsupported layout is not rewritten"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// An unsupported exclusions file yields only the built-in Program Manager
+    /// rule and is not rewritten; a current file still loads after it.
     #[test]
-    fn an_older_native_file_with_retired_keys_still_loads() {
-        let dir = std::env::temp_dir().join(format!("snapit-retired-{}", std::process::id()));
+    fn an_unsupported_exclusions_document_is_ignored_and_left_untouched() {
+        let dir = std::env::temp_dir().join(format!("snapit-excluded-old-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("settings.json");
-        // a file this port wrote before the fields were dropped: the retired
-        // keys are stripped on read instead of refused
+        let path = dir.join("excluded_applications.json");
+        let original = r#"{"Version": "2.0", "Applications": [
+            {"Keyword": "chrome", "MatchRule": "Contains", "Mouse": true}
+        ]}"#;
+        fs::write(&path, original).unwrap();
+
+        let applications = load_excluded_applications_in(path.clone(), false);
+        assert_eq!(applications.len(), 1);
+        assert_eq!(applications[0].keyword, "Program Manager");
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            original,
+            "the unsupported exclusions are not rewritten"
+        );
+
         fs::write(
             &path,
-            r##"{
-                "schema_version": 1,
-                "enable_mouse": false,
-                "run_as_admin": true,
-                "mouse_hover_animation": true,
-                "version": "2.0",
-                "enable_keyboard": true,
-                "move_up_shortcut": "Ctrl + Alt + Up"
-            }"##,
+            r#"{"schema_version": 1, "applications": [
+                {"keyword": "chrome", "match_rule": "contains", "mouse": true}
+            ]}"#,
         )
         .unwrap();
-
-        let settings = settings_store(path).load().expect("an old file loads");
-        assert!(!settings.enable_mouse, "the live keys still apply");
+        let applications = load_excluded_applications_in(path.clone(), false);
+        assert_eq!(applications.len(), 2);
+        assert_eq!(applications[0].keyword, "chrome");
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -2152,12 +1724,7 @@ mod tests {
         fs::write(&path, r#"{"schema_version": 1, "enabel_mouse": false}"#).unwrap();
 
         let mut problems = Vec::new();
-        let settings = load_settings_paths(
-            path.clone(),
-            dir.join("Settings.json"),
-            &mut problems,
-            false,
-        );
+        let settings = load_settings_paths(path.clone(), &mut problems, false);
 
         assert_eq!(
             settings,
@@ -2178,22 +1745,17 @@ mod tests {
     }
 
     /// The `--dump-zones` load is the read-only one: a missing settings file
-    /// stays missing instead of being seeded, and the diagnostic still reports
-    /// what a run would have done.
+    /// stays missing instead of being seeded, and an unsupported document is
+    /// not rewritten either.
     #[test]
     fn a_read_only_load_writes_nothing() {
         let dir = std::env::temp_dir().join(format!("snapit-read-only-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("settings.json");
-        // Not `Settings.json`: the two names are one file on a case-insensitive
-        // filesystem, so the fixture could not tell "imported" from "written".
-        // The real pair collides there on purpose, and `same_file` is what
-        // keeps the import from retiring the file it just read.
-        let legacy = dir.join("LegacySettings.json");
 
         let mut problems = Vec::new();
-        let settings = load_settings_paths(path.clone(), legacy.clone(), &mut problems, true);
+        let settings = load_settings_paths(path.clone(), &mut problems, true);
         assert_eq!(settings, Settings::default());
         assert!(
             !path.exists(),
@@ -2201,108 +1763,13 @@ mod tests {
         );
         assert!(problems.is_empty(), "{problems:?}");
 
-        // The old file is imported for the dump but neither rewritten nor
-        // retired.
-        fs::write(&legacy, r#"{"EnableMouse": false}"#).unwrap();
-        let settings = load_settings_paths(path.clone(), legacy.clone(), &mut problems, true);
-        assert!(!settings.enable_mouse, "the dump sees the imported value");
-        assert!(!path.exists(), "the import is not written back");
-        assert!(legacy.exists(), "the old file is not retired");
+        // An unsupported document is not rewritten by the dump either.
+        let original = r#"{"enable_mouse": false}"#;
+        fs::write(&path, original).unwrap();
+        let settings = load_settings_paths(path.clone(), &mut problems, true);
+        assert_eq!(settings, Settings::default());
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
 
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn the_old_layout_and_exclusions_import() {
-        let dir = std::env::temp_dir().join(format!("snapit-import-layout-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        let layout_path = dir.join("layout.json");
-        fs::write(
-            &layout_path,
-            r#"{"Version": "2.0", "Name": "x", "Size": "100,100",
-                "LayoutLines": [{"Point": "1,2", "Size": "0,3", "SplitDirection": "Vertical"}]}"#,
-        )
-        .unwrap();
-        let layout = import_layout(&layout_path).expect("layout imports");
-        assert_eq!(layout.name, "x");
-        assert_eq!(
-            layout.layout_lines[0].split_direction,
-            SplitDirection::Vertical
-        );
-        let json = serde_json::to_string(&layout).unwrap();
-        assert!(json.contains("\"layout_lines\""));
-        assert!(json.contains("\"vertical\""));
-
-        let excluded_path = dir.join("excluded.json");
-        fs::write(
-            &excluded_path,
-            r#"{"Version": "2.0", "Applications": [
-                {"Keyword": "chrome", "MatchRule": "Contains", "Mouse": true, "Keyboard": true}
-            ]}"#,
-        )
-        .unwrap();
-        let excluded = import_excluded(&excluded_path).expect("exclusions import");
-        assert_eq!(excluded.applications[0].match_rule, MatchRule::Contains);
-        let json = serde_json::to_string(&excluded).unwrap();
-        assert!(json.contains("\"applications\""));
-        assert!(json.contains("\"contains\""));
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn a_pre_suite_folder_is_renamed_into_the_suite_tree() {
-        let dir = std::env::temp_dir().join(format!("snapit-adopt-rename-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        let legacy = dir.join(".devtools").join("snapit");
-        let target = dir.join(".warp").join("snapit");
-        fs::create_dir_all(&legacy).unwrap();
-        fs::write(legacy.join("Settings.json"), "{}").unwrap();
-
-        adopt_legacy_dir(&legacy, &target);
-
-        assert!(target.join("Settings.json").is_file());
-        assert!(!legacy.exists(), "the legacy folder moved whole");
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn an_existing_suite_folder_absorbs_the_pre_suite_children() {
-        let dir = std::env::temp_dir().join(format!("snapit-adopt-merge-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        let legacy = dir.join(".devtools").join("snapit");
-        let target = dir.join(".warp").join("snapit");
-        fs::create_dir_all(&legacy).unwrap();
-        fs::create_dir_all(&target).unwrap();
-        // Distinct names on purpose: a pair that differs only by case is one
-        // file on Windows and on macOS, so it cannot show a file collision and
-        // a kept file at once. The pre-suite-only file moves, the colliding
-        // one is dropped in favour of the suite layout, the folder is kept.
-        fs::write(legacy.join("pre-suite-only.json"), "old").unwrap();
-        fs::write(legacy.join("shared.json"), "old").unwrap();
-        fs::write(target.join("shared.json"), "new").unwrap();
-        fs::create_dir_all(legacy.join("layouts")).unwrap();
-        fs::create_dir_all(target.join("layouts")).unwrap();
-
-        adopt_legacy_dir(&legacy, &target);
-
-        assert_eq!(
-            fs::read_to_string(target.join("pre-suite-only.json")).unwrap(),
-            "old"
-        );
-        assert_eq!(
-            fs::read_to_string(target.join("shared.json")).unwrap(),
-            "new",
-            "the suite layout wins"
-        );
-        assert!(
-            !legacy.join("shared.json").exists(),
-            "the superseded copy is gone"
-        );
-        assert!(
-            legacy.join("layouts").is_dir(),
-            "a folder collision keeps both sides"
-        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -2,7 +2,7 @@
 
 A Windows zone snapper: drag a window's title bar, see the layout zones on
 every monitor, and drop the window into the zone under the pointer. A Rust port
-of the retired .NET `Tools.SnapIt` companion.
+of the .NET `Tools.SnapIt` companion.
 
 Part of the [warp suite](https://github.com/enginkirmaci/warp-suite). Windows
 only.
@@ -50,11 +50,12 @@ layouts from the same folder for its SnapIt page preview:
 ```
 
 Only `layouts/*.json` is shared with Warp Station; the two settings files are
-this app's own. The old .NET-shaped `Settings.json`,
-`ExcludedApplicationSettings.json` and PascalCase layouts are imported once,
-rewritten native, then retired. Missing user files are seeded from
-`<exe dir>\settings\snapit`, and the `release` workflow stages that default seed
-next to the exe.
+this app's own. The files are the current versioned snake_case schema
+(`schema_version` 1). Older, unversioned or non-object documents are not read
+and not rewritten: the app falls back to defaults (or skips the layout), logs
+one internal line, and leaves the file untouched. Missing user files are seeded
+from `<exe dir>\settings\snapit`, and the `release` workflow stages that default
+seed next to the exe.
 
 `snapit.log` in the settings folder (not the family's shared `~/.warp/logs/`,
 because this app links none of the `warpui-kit-*` crates) records startup, hook

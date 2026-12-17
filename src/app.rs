@@ -47,7 +47,7 @@ impl InstanceGuard {
         }
         // SAFETY: no security descriptor, and `w!` is a NUL-terminated static
         // name; the returned handle is owned below.
-        let handle = unsafe { CreateMutexW(None, false, w!("Local\\DevTools.SnapIt.Rust")) }
+        let handle = unsafe { CreateMutexW(None, false, w!("Local\\WarpSnapit.Rust")) }
             .context("create the SnapIt instance mutex")?;
 
         // SAFETY: reads the last error set by the CreateMutexW above, with no
@@ -79,14 +79,13 @@ pub fn run(cli: Cli) -> Result<()> {
     enable_dpi_awareness();
 
     // The guard is taken before anything reads or writes the shared tree, so
-    // two launchers racing on a first start cannot both adopt, seed and import
-    // the same files. `CreateMutexW` only opens a handle (it does not block),
-    // so acquiring it early costs nothing.
+    // two launchers racing on a first start cannot both seed the same files.
+    // `CreateMutexW` only opens a handle (it does not block), so acquiring it
+    // early costs nothing.
     let instance = InstanceGuard::acquire()?;
 
     if cli.dump_zones {
-        // Read-only on purpose: `Config::load` adopts the pre-suite folder,
-        // seeds missing files and rewrites / retires the old ones, so a
+        // Read-only on purpose: `Config::load` seeds missing files, so a
         // diagnostic run would change the state it is meant to describe. A
         // running engine is fine: the guard above reports `None` and the dump
         // still prints, which is when the layout question usually comes up.

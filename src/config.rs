@@ -1,7 +1,8 @@
 //! Versioned JSON documents, local to SnapIt because this crate deliberately
 //! does not link `warpui-kit-*`. The contract matches the suite's platform
-//! store: a top-level `schema_version`, atomic replacement, and an importer at
-//! the edge for the old .NET-shaped files.
+//! store: a top-level `schema_version`, atomic replacement, and a current-only
+//! read. The store never translates an older or unversioned document; it
+//! refuses it so the caller can fall back to defaults and leave the file alone.
 
 use std::fmt;
 use std::fs;
@@ -10,7 +11,7 @@ use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 use serde::de::DeserializeOwned;
-use serde_json::{Map, Value};
+use serde_json::Value;
 
 pub const VERSION_KEY: &str = "schema_version";
 pub const CURRENT_VERSION: u32 = 1;
@@ -23,15 +24,6 @@ pub enum Error {
     Unversioned,
     Older { found: u64, supported: u32 },
     Newer { found: u64, supported: u32 },
-}
-
-impl Error {
-    pub fn needs_import(&self) -> bool {
-        matches!(
-            self,
-            Error::Unversioned | Error::Older { .. } | Error::NotAnObject
-        )
-    }
 }
 
 impl fmt::Display for Error {
@@ -73,21 +65,9 @@ impl From<serde_json::Error> for Error {
     }
 }
 
-/// Strips a leading UTF-8 BOM. The .NET app wrote these files with one, and
-/// `serde_json` rejects it.
-pub(crate) fn strip_bom(text: &str) -> &str {
-    text.trim_start_matches('\u{feff}')
-}
-
 pub struct Store<T> {
     path: PathBuf,
     version: u32,
-    /// Keys the schema has retired: removed before a document is deserialised,
-    /// so a file an older build or the .NET app wrote still loads.
-    retired: &'static [&'static str],
-    /// Keys whose values are user data (a monitor-name → GUID map, say): the
-    /// strip walk never descends into them.
-    opaque: &'static [&'static str],
     marker: PhantomData<fn() -> T>,
 }
 
@@ -99,22 +79,8 @@ where
         Self {
             path: path.into(),
             version: CURRENT_VERSION,
-            retired: &[],
-            opaque: &[],
             marker: PhantomData,
         }
-    }
-
-    /// The keys the schema has retired; see [`strip_keys`].
-    pub fn retired(mut self, keys: &'static [&'static str]) -> Self {
-        self.retired = keys;
-        self
-    }
-
-    /// The keys whose values are user data; see [`strip_keys`].
-    pub fn opaque(mut self, keys: &'static [&'static str]) -> Self {
-        self.opaque = keys;
-        self
     }
 
     pub fn path(&self) -> &Path {
@@ -139,7 +105,7 @@ where
     }
 
     fn parse(&self, text: &str) -> Result<T, Error> {
-        let mut value: Value = serde_json::from_str(strip_bom(text))?;
+        let mut value: Value = serde_json::from_str(text)?;
         let object = value.as_object_mut().ok_or(Error::NotAnObject)?;
         let found = match object.remove(VERSION_KEY) {
             Some(version) => version.as_u64().ok_or(Error::Unversioned)?,
@@ -160,7 +126,6 @@ where
                 supported: self.version,
             });
         }
-        strip_keys(&mut value, self.retired, self.opaque);
         serde_json::from_value(value).map_err(Error::Json)
     }
 
@@ -168,7 +133,7 @@ where
         let Ok(text) = fs::read_to_string(&self.path) else {
             return Ok(());
         };
-        let Ok(value) = serde_json::from_str::<Value>(strip_bom(&text)) else {
+        let Ok(value) = serde_json::from_str::<Value>(&text) else {
             return Ok(());
         };
         let Some(found) = value.get(VERSION_KEY).and_then(Value::as_u64) else {
@@ -181,132 +146,6 @@ where
             });
         }
         Ok(())
-    }
-}
-
-/// Removes the keys the schema has retired before a document is deserialised.
-/// A file from an older build or the .NET app still carries them while the
-/// native structs deny unknown fields, so they are dropped instead of refused.
-/// A key matches with case and underscores ignored (`RunAsAdmin`,
-/// `run_as_admin`), and the values of `opaque` maps are left as they are.
-pub fn strip_keys(value: &mut Value, retired: &[&str], opaque: &[&str]) {
-    fn fold(key: &str) -> String {
-        key.chars()
-            .filter(|ch| *ch != '_')
-            .flat_map(char::to_lowercase)
-            .collect()
-    }
-
-    fn walk(value: &mut Value, retired: &[String], opaque: &[&str]) {
-        match value {
-            Value::Object(object) => {
-                object.retain(|key, _| !retired.iter().any(|old| *old == fold(key)));
-                for (key, child) in object.iter_mut() {
-                    if !opaque.contains(&key.as_str()) {
-                        walk(child, retired, opaque);
-                    }
-                }
-            }
-            Value::Array(items) => {
-                for item in items {
-                    walk(item, retired, opaque);
-                }
-            }
-            _ => {}
-        }
-    }
-
-    let retired: Vec<String> = retired.iter().copied().map(fold).collect();
-    walk(value, &retired, opaque);
-}
-
-/// Normalize one old key to the new spelling.
-pub fn snake_key(key: &str) -> String {
-    if !key.bytes().any(|byte| byte.is_ascii_uppercase()) {
-        return key.to_string();
-    }
-    let chars: Vec<char> = key.chars().collect();
-    let mut out = String::with_capacity(key.len() + 4);
-    for (index, ch) in chars.iter().enumerate() {
-        if !ch.is_ascii_uppercase() {
-            out.push(*ch);
-            continue;
-        }
-        let previous = index.checked_sub(1).map(|i| chars[i]);
-        let next = chars.get(index + 1).copied();
-        let boundary = index > 0
-            && (previous.is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
-                || (previous.is_some_and(|c| c.is_ascii_uppercase())
-                    && next.is_some_and(|c| c.is_ascii_lowercase())));
-        if boundary {
-            out.push('_');
-        }
-        out.push(ch.to_ascii_lowercase());
-    }
-    out
-}
-
-/// Rename every object key, skipping the values of opaque maps.
-pub fn rename_keys(value: &mut Value, opaque: &[&str]) -> Result<bool, String> {
-    fn walk(value: &mut Value, opaque: &[&str], changed: &mut bool) -> Result<(), String> {
-        match value {
-            Value::Object(object) => {
-                let old = std::mem::take(object);
-                let mut renamed = Map::with_capacity(old.len());
-                for (key, mut child) in old {
-                    let next = snake_key(&key);
-                    if next != key {
-                        *changed = true;
-                    }
-                    if renamed.contains_key(&next) {
-                        return Err(format!("key collision: {key} and {next}"));
-                    }
-                    if !opaque.contains(&next.as_str()) {
-                        walk(&mut child, opaque, changed)?;
-                    }
-                    renamed.insert(next, child);
-                }
-                *object = renamed;
-                Ok(())
-            }
-            Value::Array(items) => {
-                for item in items {
-                    walk(item, opaque, changed)?;
-                }
-                Ok(())
-            }
-            _ => Ok(()),
-        }
-    }
-
-    let mut changed = false;
-    walk(value, opaque, &mut changed)?;
-    Ok(changed)
-}
-
-/// Rename one top-level key when the target is absent.
-pub fn move_key(value: &mut Value, old: &str, new: &str) {
-    let Some(object) = value.as_object_mut() else {
-        return;
-    };
-    let Some(moved) = object.remove(old) else {
-        return;
-    };
-    if !object.contains_key(new) {
-        object.insert(new.to_string(), moved);
-    }
-}
-
-/// Rewrite a string field's value in place, when present.
-pub fn map_value(value: &mut Value, key: &str, map: &[(&str, &str)]) {
-    let Some(object) = value.as_object_mut() else {
-        return;
-    };
-    let Some(Value::String(current)) = object.get(key) else {
-        return;
-    };
-    if let Some((_, next)) = map.iter().find(|(old, _)| *old == current) {
-        object.insert(key.to_string(), Value::String((*next).to_string()));
     }
 }
 
@@ -355,66 +194,49 @@ mod tests {
     }
 
     #[test]
-    fn keys_and_values_translate() {
-        assert_eq!(snake_key("DeactivedScreens"), "deactived_screens");
-        assert_eq!(snake_key("LayoutLines"), "layout_lines");
-        let mut value = serde_json::json!({
-            "ScreensLayouts": {"\\\\.\\DISPLAY1": "guid"},
-            "DeactivedScreens": ["\\\\.\\DISPLAY2"],
-            "MouseButton": "Left"
-        });
-        rename_keys(&mut value, &["screens_layouts"]).unwrap();
-        map_value(
-            &mut value,
-            "mouse_button",
-            &[("Left", "left"), ("Right", "right")],
-        );
-        assert_eq!(value["screens_layouts"]["\\\\.\\DISPLAY1"], "guid");
-        assert_eq!(value["deactived_screens"][0], "\\\\.\\DISPLAY2");
-        assert_eq!(value["mouse_button"], "left");
-    }
-
-    #[test]
-    fn retired_keys_are_stripped_in_both_spellings() {
-        let mut value = serde_json::json!({
-            "EnableMouse": false,
-            "RunAsAdmin": true,
-            "run_as_admin": true,
-            "applications": [{"Keyword": "chrome", "Keyboard": true}],
-            "screens_layouts": {"run_as_admin": "guid"},
-        });
-
-        strip_keys(
-            &mut value,
-            &["run_as_admin", "keyboard"],
-            &["screens_layouts"],
-        );
-
-        assert_eq!(value["EnableMouse"], false);
-        assert!(value.get("RunAsAdmin").is_none());
-        assert!(value.get("run_as_admin").is_none());
-        assert!(value["applications"][0].get("Keyboard").is_none());
-        // a user-data map's keys are not schema keys
-        assert_eq!(value["screens_layouts"]["run_as_admin"], "guid");
-    }
-
-    #[test]
-    fn a_bom_prefixed_document_parses() {
-        let path = scratch("bom");
-        // the .NET app wrote these files with a BOM, which `serde_json`
-        // rejects unless the read side strips it first
-        fs::write(
-            &path,
-            "\u{feff}{\"schema_version\": 1, \"name\": \"alpha\"}",
-        )
-        .unwrap();
+    fn an_unversioned_document_is_refused() {
+        let path = scratch("unversioned");
         let store = Store::<Doc>::new(path.clone());
-        assert_eq!(
-            store.load().unwrap(),
-            Doc {
-                name: "alpha".into()
-            }
+        for text in [
+            r#"{"name":"alpha"}"#,
+            r#"{"schema_version":0,"name":"alpha"}"#,
+        ] {
+            fs::write(&path, text).unwrap();
+            assert!(
+                matches!(store.load(), Err(Error::Unversioned)),
+                "{text} is refused"
+            );
+        }
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn a_newer_document_is_refused_and_never_replaced() {
+        let path = scratch("newer");
+        let store = Store::<Doc>::new(path.clone());
+        let original = r#"{"schema_version":9,"name":"future"}"#;
+        fs::write(&path, original).unwrap();
+        assert!(matches!(
+            store.load(),
+            Err(Error::Newer {
+                found: 9,
+                supported: 1
+            })
+        ));
+        assert!(
+            store.save(&Doc::default()).is_err(),
+            "a newer document is not overwritten"
         );
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn a_non_object_document_is_refused() {
+        let path = scratch("not-object");
+        let store = Store::<Doc>::new(path.clone());
+        fs::write(&path, r#"["alpha"]"#).unwrap();
+        assert!(matches!(store.load(), Err(Error::NotAnObject)));
         let _ = fs::remove_dir_all(path.parent().unwrap());
     }
 }

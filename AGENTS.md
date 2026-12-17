@@ -34,11 +34,12 @@ Warp Station reads the same layouts; this app also owns
 %USERPROFILE%\.warp\snapit\layouts\*.json
 ```
 
-The old .NET-shaped `Settings.json` and PascalCase layouts are importer input
-only: read once, rewritten native, then retired. Keep the value quirks the
-importer tolerates (numbers may be strings, points/sizes are `"x,y"`, colours
-are `"#AARRGGBB"`). Missing user files are seeded from
-`<exe dir>\settings\snapit`.
+The files are the current versioned snake_case schema (`schema_version` 1).
+Older, unversioned or non-object documents are not read and not rewritten: the
+app falls back to defaults (or skips the layout), logs one internal line, and
+leaves the file untouched. The parser accepts the schema's value forms: numbers
+may be strings, points/sizes are `"x,y"`, and colours are `"#AARRGGBB"`. Missing
+user files are seeded from `<exe dir>\settings\snapit`.
 
 **Changing a field, a file name or the settings location is a cross-app
 contract change: update Warp Station in the same commit.** The schema contract
@@ -58,7 +59,7 @@ is
   `~/.warp/snapit/snapit.log` — the field diagnostic for "the window did not
   move". This is the family's one logging exception, because the app links no
   kit crate; at 4 MB the file is rotated to `snapit.log.1`.
-- The process holds the mutex `Local\DevTools.SnapIt.Rust`. DPI awareness is
+- The process holds the mutex `Local\WarpSnapit.Rust`. DPI awareness is
   per-monitor v2.
 
 ## Tests and builds
@@ -79,8 +80,7 @@ The shared build cache and the `.cargo/config.toml` kit override are in
 
 - Make a neutral module depend on `windows` or `tiny-skia` in a way that
   breaks its Linux unit tests.
-- Reintroduce the PascalCase field names; the old spelling belongs in the
-  importer fixture only.
+- Reintroduce the old PascalCase field names; the schema is snake_case.
 - Change the `"x,y"` encoding.
 - Add a desktop entry or an installer; this app is a Windows portable zip.
 - Hide the console in the release binary; the log and `--dump-zones` are
