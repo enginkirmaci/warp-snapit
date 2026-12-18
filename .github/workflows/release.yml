@@ -1,7 +1,7 @@
 name: release
 
 # Tag the commit whose version.toml says v<version>; warp-snapit is
-# Windows-only, so there is no Linux job and no installer. The shared release
+# Windows-only, so there is no Linux job and the release is a portable ZIP. The shared release
 # pipeline lives in enginkirmaci/warp-suite at main (the only ref carrying the
 # unreleased reusable workflow); this release becomes runnable once those suite
 # changes are pushed. It builds and packages this repository alone through the
@@ -25,5 +25,3 @@ jobs:
     with:
       app: warp-snapit
       linux: false
-      # No windows_app_id in app.toml: portable ZIP only.
-      installer: false
