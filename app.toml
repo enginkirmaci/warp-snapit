@@ -3,6 +3,7 @@
 # everything it needs.
 [app]
 package = "warp-snapit"
+display_name = "Warp SnapIt"
 linux_skip = true
 icon_prefix = "snapit"
 notes = """

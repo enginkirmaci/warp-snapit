@@ -1,8 +1,12 @@
 name: release
 
-# Tag the commit whose version.toml says v<version>; the job checks that and
-# publishes the portable zip. warp-snapit is Windows-only, so there is no Linux
-# job.
+# Tag the commit whose version.toml says v<version>; warp-snapit is
+# Windows-only, so there is no Linux job and no installer. The shared release
+# pipeline lives in enginkirmaci/warp-suite at main (the only ref carrying the
+# unreleased reusable workflow); this release becomes runnable once those suite
+# changes are pushed. It builds and packages this repository alone through the
+# warp-installer engine's standalone build. Triggers, permissions and concurrency
+# stay here.
 on:
   push:
     tags:
@@ -16,65 +20,10 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  windows:
-    runs-on: windows-latest
-    defaults:
-      run:
-        shell: pwsh
-    steps:
-      - uses: actions/checkout@v6
-
-      - name: Check the tag against version.toml
-        shell: bash
-        run: |
-          tag="${GITHUB_REF_NAME#v}"
-          actual=$(python scripts/version.py show --json | python -c 'import json,sys; print(json.load(sys.stdin)["version"])')
-          test "$tag" = "$actual" || {
-            echo "::error::version.toml says $actual, the tag says $tag"
-            exit 1
-          }
-
-      - name: Read the pinned channel
-        shell: bash
-        run: echo "channel=$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)" >> "$GITHUB_OUTPUT"
-        id: toolchain
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          toolchain: ${{ steps.toolchain.outputs.channel }}
-
-      - uses: Swatinem/rust-cache@v2
-
-      - name: Stamp the build facts (commit, channel, released)
-        shell: bash
-        run: >
-          python scripts/version.py show --json
-          | python -c 'import json,sys; f=json.load(sys.stdin); [print(f"WARP_SUITE_{k.upper()}={f[k]}") for k in ("commit", "channel", "released")]'
-          >> "$GITHUB_ENV"
-
-      - name: cargo build --release
-        run: cargo build --release --locked
-
-      - name: Stage the portable zip
-        run: |
-          $version = (python scripts/version.py show --json | ConvertFrom-Json).version
-          $stage = "dist/warp-snapit-$version-windows-x64"
-          New-Item -ItemType Directory -Force -Path $stage | Out-Null
-          Copy-Item target/release/warp-snapit.exe $stage
-          if (Test-Path packaging/windows/settings) {
-            Copy-Item packaging/windows/settings $stage -Recurse
-          }
-          $zip = "$stage.zip"
-          Compress-Archive -Path "$stage/*" -DestinationPath $zip
-          $hash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
-          "$hash  $(Split-Path $zip -Leaf)" | Set-Content dist/SHA256SUMS
-
-      - uses: softprops/action-gh-release@v3
-        with:
-          tag_name: ${{ github.ref_name }}
-          name: warp-snapit ${{ github.ref_name }}
-          body: |
-            Portable Windows build of warp-snapit ${{ github.ref_name }}.
-            Extract the zip; no installer.
-          files: |
-            dist/*-windows-x64.zip
-            dist/SHA256SUMS
+  release:
+    uses: enginkirmaci/warp-suite/.github/workflows/app-release.yml@main
+    with:
+      app: warp-snapit
+      linux: false
+      # No windows_app_id in app.toml: portable ZIP only.
+      installer: false

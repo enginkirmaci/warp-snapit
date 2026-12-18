@@ -1,7 +1,9 @@
 name: ci
 
-# The app's own gate. The kits come from the pinned git tag, so the job needs
-# the public warp-suite repository; no read token is needed.
+# The app's own gate. The shared gate is the reusable app-ci workflow in
+# enginkirmaci/warp-suite at main, the only ref carrying the unreleased
+# reusable workflow; this CI becomes runnable once those suite changes are
+# pushed. Triggers, permissions and concurrency stay here.
 on:
   push:
     branches: [main]
@@ -15,64 +17,11 @@ concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
-env:
-  CARGO_TERM_COLOR: always
-  CARGO_INCREMENTAL: '0'
-  CARGO_PROFILE_DEV_DEBUG: '0'
-  CARGO_PROFILE_TEST_DEBUG: '0'
-
 jobs:
   test:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v6
-
-      - name: Read the pinned channel
-        run: echo "channel=$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)" >> "$GITHUB_OUTPUT"
-        id: toolchain
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          toolchain: ${{ steps.toolchain.outputs.channel }}
-          components: clippy, rustfmt
-
-      - uses: Swatinem/rust-cache@v2
-
-      - name: Version consistency
-        run: python3 scripts/version.py check
-
-      - name: cargo fmt --check
-        run: cargo fmt --all --check
-
-      - name: cargo clippy
-        run: cargo clippy --locked --all-targets -- -D warnings
-
-      - name: cargo test
-        run: cargo test --locked
-
-  windows:
-    # The engine is Windows-only and every one of its modules is behind
-    # `#[cfg(windows)]`, so the Linux job above compiles none of it: a type
-    # error in `engine`, `hooks`, `overlay`, `win32` or `cornering` reached the
-    # release workflow instead of CI. This job is the gate that actually sees
-    # those modules.
-    runs-on: windows-latest
-    steps:
-      - uses: actions/checkout@v6
-
-      - name: Read the pinned channel
-        id: toolchain
-        shell: bash
-        run: echo "channel=$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)" >> "$GITHUB_OUTPUT"
-
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          toolchain: ${{ steps.toolchain.outputs.channel }}
-          components: clippy
-
-      - uses: Swatinem/rust-cache@v2
-
-      - name: cargo clippy
-        run: cargo clippy --locked --all-targets -- -D warnings
-
-      - name: cargo test
-        run: cargo test --locked
+    uses: enginkirmaci/warp-suite/.github/workflows/app-ci.yml@main
+    with:
+      # The Windows job is the gate that sees the #[cfg(windows)] engine,
+      # hooks, overlay and win32 modules; the Linux job only compiles the
+      # neutral modules.
+      windows: true

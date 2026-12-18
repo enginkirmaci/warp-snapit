@@ -65,10 +65,12 @@ is
 ## Tests and builds
 
 `cargo test -p warp-snapit` runs the neutral modules on any platform; the app
-builds only on Windows, through `scripts\build.ps1 -App warp-snapit`. The suite
-ships a portable zip with the exe plus the default settings seed;
-`linux_skip = true` keeps it out of the Linux bundle, and there is no `.iss`
-and no installer.
+builds only on Windows, through the warp-installer engine (`warp-installer build --app
+warp-snapit` from a suite checkout, or `warp-installer build --standalone --root
+../warp-snapit --no-installer`). The suite ships a portable zip with the exe
+plus the default settings seed;
+`linux_skip = true` keeps it out of the Linux bundle; `app.toml` declares no
+`windows_app_id`, so the engine ships no installer.
 
 Captures and review reports are working files, not repository content: a report
 that is still useful belongs in `plans/` or `docs/agents/`.
