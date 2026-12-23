@@ -59,8 +59,10 @@ seed next to the exe.
 
 `snapit.log` in the settings folder (not the family's shared `~/.warp/logs/`,
 because this app links none of the `warpui-kit-*` crates) records startup, hook
-and overlay failures. It is capped: at 4 MB it rotates to `snapit.log.1`,
-replacing the previous one.
+and overlay failures. It stays the live file; the first line of a new UTC day
+moves the previous file to `snapit-YYYYMMDD.log`. Daily archives and the legacy
+`snapit.log.1` older than 30 days are removed, so the folder keeps the last 30
+days of diagnostics.
 
 ## License
 

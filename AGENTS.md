@@ -58,7 +58,9 @@ is
 - A drag, a hover change and a drop each write one line to
   `~/.warp/snapit/snapit.log` — the field diagnostic for "the window did not
   move". This is the family's one logging exception, because the app links no
-  kit crate; at 4 MB the file is rotated to `snapit.log.1`.
+  kit crate; the live file stays `snapit.log`, the first line of a new UTC day
+  moves it to `snapit-YYYYMMDD.log`, and archives (plus the legacy
+  `snapit.log.1`) older than 30 days are pruned.
 - The process holds the mutex `Local\WarpSnapit.Rust`. DPI awareness is
   per-monitor v2.
 
